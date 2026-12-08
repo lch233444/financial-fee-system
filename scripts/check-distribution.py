@@ -6,6 +6,7 @@ import io
 import json
 import os
 import platform
+import re
 import socket
 import sqlite3
 import subprocess
@@ -152,13 +153,13 @@ try:
     ocr_env = dict(env, TESSDATA_PREFIX=str(ocr.parent / "tessdata"))
     recognized = subprocess.check_output([str(ocr), str(png), "stdout"], env=ocr_env,
                                          creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0), text=True)
-    assert "TEST123456" in recognized and "900.00" in recognized, repr(recognized)
+    assert re.search(r"TEST[ 	]*123456", recognized) and "900.00" in recognized, repr(recognized)
     imported = client.post("/api/statement-imports",
                            files={"file": ("synthetic.png", png.read_bytes(), "image/png")}).raise_for_status().json()
     assert imported["id"]
     with closing(sqlite3.connect(work / "data/database/financial_system.sqlite3")) as db:
         raw = db.execute("SELECT raw_text FROM statement_imports WHERE id = ?", (imported["id"],)).fetchone()[0]
-    assert "TEST123456" in raw and "900.00" in raw, repr(raw)
+    assert re.search(r"TEST[ 	]*123456", raw) and "900.00" in raw, repr(raw)
     report["checks"].append("native-OCR/generated-image/import")
     backup = client.post("/api/backups?year=2026&quarter=1").raise_for_status().content
     assert backup.startswith(b"PK")

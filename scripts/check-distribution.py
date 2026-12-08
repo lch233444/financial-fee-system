@@ -14,7 +14,7 @@ import time
 from pathlib import Path
 
 import httpx
-from PIL import Image, ImageDraw
+from PIL import Image, ImageDraw, ImageFont
 from pypdf import PdfReader
 
 p = argparse.ArgumentParser()
@@ -129,15 +129,22 @@ try:
             assert any(name.endswith("NotoSansSC-Regular") for name in font_names), font_names
             assert any(name.endswith("NotoSansSC-Bold") for name in font_names), font_names
     report["checks"].append("calculate/finalize/zero-invoice/bilingual-PDF")
-    picture = Image.new("RGB", (1200, 450), "white")
-    draw = ImageDraw.Draw(picture)
-    for n, text in enumerate(["SYNTHETIC TEST DOCUMENT", "Account: TEST123456", "Balance: HKD 900.00"]):
-        draw.text((40, 40 + 95 * n), text, fill="black", font_size=45)
-    png = work / "ocr.png"
-    picture.save(png)
     runtime = exe.parent
     if exe.parent.name == "MacOS" and exe.parent.parent.name == "Contents":
         runtime = exe.parent.parent / "Resources" / f"runtime-{platform.machine()}"
+    # Pillow's default font can change with the wheel. Use a clear typeface
+    # at a consistent resolution for the native application OCR smoke test.
+    if os.name == "nt":
+        font_path = Path(os.environ["WINDIR"]) / "Fonts/arial.ttf"
+    else:
+        font_path = Path("/System/Library/Fonts/Supplemental/Arial.ttf")
+    font = ImageFont.truetype(str(font_path), 54)
+    picture = Image.new("RGB", (1400, 480), "white")
+    draw = ImageDraw.Draw(picture)
+    for n, text in enumerate(["SYNTHETIC TEST DOCUMENT", "Account: TEST123456", "Balance: HKD 900.00"]):
+        draw.text((72, 72 + 110 * n), text, fill="black", font=font)
+    png = work / "ocr.png"
+    picture.save(png, dpi=(300, 300))
     ocr = runtime / ("Tesseract-OCR/tesseract.exe" if os.name == "nt" else "_internal/Tesseract-OCR/tesseract")
     if os.name == "nt":
         from app.services.ocr_runtime import prepare_windows_runtime
@@ -145,13 +152,13 @@ try:
     ocr_env = dict(env, TESSDATA_PREFIX=str(ocr.parent / "tessdata"))
     recognized = subprocess.check_output([str(ocr), str(png), "stdout"], env=ocr_env,
                                          creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0), text=True)
-    assert "TEST123456" in recognized and "900.00" in recognized
+    assert "TEST123456" in recognized and "900.00" in recognized, repr(recognized)
     imported = client.post("/api/statement-imports",
                            files={"file": ("synthetic.png", png.read_bytes(), "image/png")}).raise_for_status().json()
     assert imported["id"]
     with closing(sqlite3.connect(work / "data/database/financial_system.sqlite3")) as db:
         raw = db.execute("SELECT raw_text FROM statement_imports WHERE id = ?", (imported["id"],)).fetchone()[0]
-    assert "TEST123456" in raw and "900.00" in raw
+    assert "TEST123456" in raw and "900.00" in raw, repr(raw)
     report["checks"].append("native-OCR/generated-image/import")
     backup = client.post("/api/backups?year=2026&quarter=1").raise_for_status().content
     assert backup.startswith(b"PK")

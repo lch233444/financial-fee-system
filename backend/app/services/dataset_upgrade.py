@@ -1,4 +1,4 @@
-"""Back up and rehearse an existing 1.2 package before its additive upgrade."""
+"""Back up and rehearse registered data packages before supported upgrades."""
 from contextlib import closing
 import sqlite3
 from uuid import uuid4
@@ -6,6 +6,7 @@ from uuid import uuid4
 from .. import database
 from ..config import using_settings
 from . import backup
+from .annual_period_contract import ANNUAL_REVISION
 from .zero_fee_invoice_contract import ZERO_FEE_REVISION
 
 
@@ -16,10 +17,11 @@ def upgrade_registered_dataset(settings, engine_factory) -> None:
         if not db.execute("SELECT 1 FROM sqlite_master WHERE name='alembic_version'").fetchone():
             return  # The established legacy bootstrap performs its own checks.
         revision = db.execute('SELECT version_num FROM alembic_version').fetchone()[0]
-    if revision != ZERO_FEE_REVISION:
+    source_version = {ZERO_FEE_REVISION: "1.2.0", ANNUAL_REVISION: "1.3.1"}.get(revision)
+    if source_version is None:
         return
     with using_settings(settings):
-        original = backup.create_backup(_source_app_version='1.2.0')
+        original = backup.create_backup(_source_app_version=source_version)
         isolated_root = settings.data_root / 'tmp' / ('cycle_upgrade_' + uuid4().hex[:8])
         manifest = backup.validate_backup(original, isolated_root, allow_upgrade=True)
         backup._rebase_data_package_database(isolated_root, isolated_root, manifest, allow_upgrade=True)

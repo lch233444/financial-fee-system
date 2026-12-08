@@ -30,6 +30,7 @@ from .release_100_contract import RELEASE_100_REVISION, HWM_TRIGGER_SQL, release
 from .invoice_payee_contract import PAYEE_REVISION, payee_trigger_sql_is_current
 from .workflow_guard_contract import workflow_trigger_sql_is_current, workflow_trigger_sql_is_legacy
 from .annual_period_contract import ANNUAL_REVISION, PERIOD_TRIGGER_SQL, annual_schema_is_current
+from .transaction_void_contract import TRANSACTION_VOID_REVISION, VOID_TRIGGER_SQL, transaction_void_schema_is_current
 
 
 INCLUDED_DIRECTORIES = ("attachments", "statement_imports", "output")
@@ -62,6 +63,7 @@ SUPPORTED_DATABASE_REVISIONS = frozenset(
         "c1a7d5e9b402",
         "d4f8a1c73b29",
         "e8b2c6d91a04", PAYEE_REVISION, INVOICE_GROUP_REVISION, COMPANY_SCOPE_REVISION, RELEASE_100_REVISION, CORRECTION_REVISION, CLOSING_DATE_REVISION, MEETING_REVISION, ZERO_FEE_REVISION, ANNUAL_REVISION,
+        TRANSACTION_VOID_REVISION,
     }
 )
 OLD_HEAD_TRIGGER_NAMES = frozenset(
@@ -190,7 +192,7 @@ _LEGACY_REUSE_CORRECTION_FIELD = "legacy_reuse_correction_audit_id"
 _LEGACY_REUSE_REVISION = "c1a7d5e9b402"
 _LEGACY_REUSE_CORRECTION_ACTION = "LEGACY_STATEMENT_DELETE_ID_REUSE_DISAMBIGUATED"
 _LEGACY_REUSE_PROOF = "historical_delete_created_before_reused_statement"
-CURRENT_DATABASE_REVISION = ANNUAL_REVISION
+CURRENT_DATABASE_REVISION = TRANSACTION_VOID_REVISION
 PATH_REBASE_TRIGGER_NAMES = (
     "trg_attachment_financial_history_update",
     "trg_attachment_update_block_finalized_evidence",
@@ -672,8 +674,8 @@ class RestoreStageResult:
 
 
 def create_backup(snapshot_year: int | None = None, snapshot_quarter: int | None = None, *, _source_app_version: str | None = None) -> Path:
-    # Only the audited registered-1.2.0 upgrade calls this internal option.
-    if _source_app_version not in (None, "1.2.0"):
+    # Only registered upgrades with an exact known source schema use this option.
+    if _source_app_version not in (None, "1.2.0", "1.3.1"):
         raise ValueError("不支持的升级前备份版本")
     settings = get_settings()
     now = datetime.now()
@@ -782,7 +784,8 @@ def create_backup(snapshot_year: int | None = None, snapshot_quarter: int | None
                 "files": files,
             }
             if _source_app_version is not None:
-                manifest.pop("settlement_cycle")
+                if _source_app_version == "1.2.0":
+                    manifest.pop("settlement_cycle")
                 _validate_upgrade_revision(manifest, _sqlite_database_revision(db_copy))
             (tmp / "manifest.json").write_text(
                 json.dumps(manifest, ensure_ascii=False, indent=2),
@@ -1494,7 +1497,7 @@ def _validate_upgrade_revision(manifest: dict, revision: str | None) -> None:
     # These released formats have complete current file-reference semantics.
     # Earlier formats require their matching program; never infer compatibility.
     revisions = {"1.1.4": MEETING_REVISION, "1.1.5": MEETING_REVISION, "1.1.6": ZERO_FEE_REVISION, "1.2.0": ZERO_FEE_REVISION,
-                 "1.3.0": CURRENT_DATABASE_REVISION, APP_VERSION: CURRENT_DATABASE_REVISION}
+                 "1.3.0": ANNUAL_REVISION, "1.3.1": ANNUAL_REVISION, APP_VERSION: CURRENT_DATABASE_REVISION}
     if manifest.get("app_version") not in revisions or revision != revisions[manifest["app_version"]]:
         raise ValueError("该数据包版本或数据库结构尚不支持自动升级，请先用对应版本转换")
 
@@ -1506,13 +1509,13 @@ def _validate_manifest(manifest: object, *, allow_upgrade: bool = False) -> dict
     manifest_format = manifest.get("format")
     if manifest_format == BACKUP_FORMAT:
         version = manifest.get("app_version")
-        if allow_upgrade and version not in {"1.1.4", "1.1.5", "1.1.6", "1.2.0", "1.3.0", APP_VERSION}:
+        if allow_upgrade and version not in {"1.1.4", "1.1.5", "1.1.6", "1.2.0", "1.3.0", "1.3.1", APP_VERSION}:
             raise ValueError("该数据包版本暂不支持；高于当前程序的版本请先升级程序")
         if not allow_upgrade and version != APP_VERSION:
             raise ValueError(
                 f"数据包系统版本不一致：数据包为{manifest.get('app_version')}，当前系统为{APP_VERSION}"
             )
-        expected_keys = CURRENT_MANIFEST_KEYS if version in {"1.3.0", APP_VERSION} else MANIFEST_KEYS
+        expected_keys = CURRENT_MANIFEST_KEYS if version in {"1.3.0", "1.3.1", APP_VERSION} else MANIFEST_KEYS
         if set(manifest) != expected_keys:
             raise ValueError("数据包清单结构无效")
         cycle = manifest.get("settlement_cycle", "QUARTERLY")
@@ -1872,7 +1875,10 @@ def validate_database_structure(connection: sqlite3.Connection) -> None:
             or revision_rows[0][0] not in SUPPORTED_DATABASE_REVISIONS
         ):
             raise ValueError("备份数据库迁移版本不受当前系统支持")
-        database_revision = revision_rows[0][0]
+        has_transaction_void = revision_rows[0][0] == TRANSACTION_VOID_REVISION
+        database_revision = ANNUAL_REVISION if has_transaction_void else revision_rows[0][0]
+        if has_transaction_void and not transaction_void_schema_is_current(connection):
+            raise ValueError("备份数据库供款撤销保护结构不兼容")
         if database_revision in {
             "c4b7f1d92e60",
             "9d2f6a8c4b13",
@@ -2079,6 +2085,8 @@ def validate_database_structure(connection: sqlite3.Connection) -> None:
                 expected_trigger_names = (expected_trigger_names - set(CODE_TRIGGER_SQL)) | set(EVIDENCE_TRIGGER_SQL)
             if database_revision == ANNUAL_REVISION:
                 expected_trigger_names = expected_trigger_names | set(PERIOD_TRIGGER_SQL)
+            if has_transaction_void:
+                expected_trigger_names = expected_trigger_names | set(VOID_TRIGGER_SQL)
             if set(trigger_sql) != expected_trigger_names or any(
                 not trigger_sql[name].strip() for name in expected_trigger_names
             ):

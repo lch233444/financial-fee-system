@@ -69,12 +69,14 @@ def init_db(*, target_settings=None, target_engine=None) -> None:
             from .services.finance_meeting_contract import MEETING_REVISION
             from .services.zero_fee_invoice_contract import ZERO_FEE_REVISION, zero_fee_schema_is_current
             from .services.annual_period_contract import ANNUAL_REVISION, annual_schema_is_current
+            from .services.transaction_void_contract import TRANSACTION_VOID_REVISION, transaction_void_schema_is_current
             # Stamp only inside the transaction that validates the complete
             # current schema. A partial unversioned shape remains untouched.
             with engine.begin() as connection:
                 connection.exec_driver_sql("BEGIN IMMEDIATE")
                 connection.exec_driver_sql("CREATE TABLE alembic_version (version_num VARCHAR(32) NOT NULL PRIMARY KEY)")
-                revision = (ANNUAL_REVISION if annual_schema_is_current(connection) else
+                revision = (TRANSACTION_VOID_REVISION if transaction_void_schema_is_current(connection) else
+                            ANNUAL_REVISION if annual_schema_is_current(connection) else
                             ZERO_FEE_REVISION if zero_fee_schema_is_current(connection) else MEETING_REVISION)
                 connection.exec_driver_sql("INSERT INTO alembic_version VALUES (?)", (revision,))
                 try:
@@ -114,6 +116,8 @@ def init_db(*, target_settings=None, target_engine=None) -> None:
             master_table.c.company_id.nullable = False
             master_table.append_column(Column("code", String(20 if master_name == "fcs" else 40), nullable=False))
             master_table.append_constraint(UniqueConstraint("company_id", "code", name="uq_fc_company_code" if master_name == "fcs" else "uq_fee_plan_company_code"))
+        bootstrap_transactions = bootstrap_metadata.tables["transactions"]
+        bootstrap_transactions._columns.remove(bootstrap_transactions.c.void_reason)
         bootstrap_metadata.tables["attachments"]._columns.remove(bootstrap_metadata.tables["attachments"].c.superseded)
         bootstrap_invoice = bootstrap_metadata.tables["invoices"]
         # Missing legacy tables must also get the pre-0.2.27 invoice index.

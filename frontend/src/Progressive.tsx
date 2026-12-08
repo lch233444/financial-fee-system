@@ -1,4 +1,4 @@
-import { type PropsWithChildren, useEffect, useId, useLayoutEffect, useRef, useState } from "react";
+import { type PropsWithChildren, type ReactNode, useEffect, useId, useLayoutEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { ArrowLeft, CircleHelp } from "lucide-react";
 
@@ -55,11 +55,15 @@ export function HelpTip({ title, children }: PropsWithChildren<{ title: string }
   </span>;
 }
 
-/** Navigation only. The parent keeps the form mounted to retain unsaved values. */
-export function DetailBack({ onBack, label = "返回列表", title, disabled = false }: {
-  onBack: () => void; label?: string; title: string; disabled?: boolean;
+/** Details header. The parent manages the state of any accompanying action. */
+export function DetailBack({ onBack, label = "返回列表", title, disabled = false, action }: {
+  onBack: () => void; label?: string; title: string; disabled?: boolean; action?: ReactNode;
 }) {
   const heading = useRef<HTMLHeadingElement>(null);
   useEffect(() => { heading.current?.focus({ preventScroll: true }); heading.current?.scrollIntoView?.({ block: "start" }); }, []);
-  return <div className="detail-back"><button type="button" className="ghost" onClick={onBack} disabled={disabled}><ArrowLeft size={17} aria-hidden="true" />{label}</button><h2 ref={heading} tabIndex={-1}>{title}</h2></div>;
+  return <div className="detail-back">
+    <button type="button" className="ghost" onClick={onBack} disabled={disabled}><ArrowLeft size={17} aria-hidden="true" />{label}</button>
+    <h2 ref={heading} tabIndex={-1}>{title}</h2>
+    {action}
+  </div>;
 }

@@ -18,16 +18,48 @@ function setup(initialQuarter = "2") {
   ];
   const clients = ["客户甲", "客户乙", "未来客户", "结束缺日期", "开始缺日期", "待补全客户", "无账户客户"].map((name, index) => ({ id: index + 1, name, fc_id: index === 1 ? 2 : 1, fc_name: index === 1 ? "顾问乙" : "顾问甲", management_start_date: "2020-01-01", status: index === 5 ? "DRAFT" : index === 1 ? "CLOSED" : "ACTIVE" }));
   const records: Record<string, unknown> = { "/api/accounts": accounts, "/api/clients": clients, "/api/fcs": [{ id: 1, name: "顾问甲" }, { id: 2, name: "顾问乙" }], "/api/fee-plans": [{ id: 1, name: "基础计划" }, { id: 2, name: "特殊计划" }] };
-  const fetcher = vi.fn(async (path: string) => new Response(JSON.stringify(records[path] ?? [])));
+  const fetcher = vi.fn(async (path: string, options?: RequestInit) => {
+    if (path === "/api/clients/1" && options?.method === "PATCH") {
+      clients[0].name = JSON.parse(String(options.body)).name;
+      return new Response(JSON.stringify(clients[0]));
+    }
+    return new Response(JSON.stringify(records[path] ?? []));
+  });
   vi.stubGlobal("fetch", fetcher);
-  const view = render(<ClientsPage notify={vi.fn()} initialYear="2026" initialQuarter={initialQuarter} />);
-  return { ...view, fetcher };
+  const notify = vi.fn();
+  const view = render(<ClientsPage notify={notify} initialYear="2026" initialQuarter={initialQuarter} />);
+  return { ...view, fetcher, notify };
 }
 
 async function choose(label: string, name: string) {
   fireEvent.focus(screen.getByRole("combobox", { name: label }));
   fireEvent.click(await screen.findByRole("option", { name, exact: true }));
 }
+
+test("更正姓名只更新所选客户，原有账户仍显示在同一档案", async () => {
+  const { fetcher, notify } = setup();
+  const card = (await screen.findByText("客户甲")).closest("article")!;
+  fireEvent.click(within(card).getByRole("button", { name: "查看账户" }));
+  const header = screen.getByRole("heading", { name: "客户甲" }).closest(".detail-back")!;
+  const rename = within(header).getByRole("button", { name: "修改姓名" });
+  expect(within(header).getByRole("button", { name: "返回列表" })).toBeTruthy();
+  expect(screen.queryByRole("region", { name: "修改客户姓名" })).toBeNull();
+  fireEvent.click(rename);
+  const nameInput = screen.getByRole("textbox", { name: /^客户姓名/ });
+  expect(document.activeElement).toBe(nameInput);
+  fireEvent.change(nameInput, { target: { value: "   " } });
+  fireEvent.click(screen.getByRole("button", { name: "保存姓名" }));
+  await screen.findByText(/请填写1至200/);
+  expect(fetcher.mock.calls.some(([, options]) => options?.method === "PATCH")).toBe(false);
+  fireEvent.change(screen.getByRole("textbox", { name: /^客户姓名/ }), { target: { value: " 客户甲正确姓名 " } });
+  fireEvent.click(screen.getByRole("button", { name: "保存姓名" }));
+  await waitFor(() => expect(notify).toHaveBeenCalledWith("客户姓名已更新"));
+  expect(fetcher).toHaveBeenCalledWith("/api/clients/1", expect.objectContaining({
+    method: "PATCH", body: JSON.stringify({ name: "客户甲正确姓名" }),
+  }));
+  expect(within(screen.getByRole("region", { name: "账户资料" })).getByText("ACCOUNT-A")).toBeTruthy();
+  expect(screen.queryByRole("button", { name: "保存姓名" })).toBeNull();
+});
 
 test("期间客户按实际子账户去重，已结束账户及无账单客户计入，缺日期和Draft不计入", async () => {
   setup();

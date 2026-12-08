@@ -32,7 +32,7 @@ def _seed_history(settings, *, finalize_q3=True):
     HistoricalSettlement = historical_model(QuarterlySettlement, engine)
     # Seed the actual historical schema, not columns introduced by later releases.
     historical_tables = {model: Table(model.__tablename__, MetaData(), autoload_with=engine)
-                         for model in (SettlementAccountLine, FC, FeePlan, Attachment)}
+                         for model in (SettlementAccountLine, FC, FeePlan, Attachment, TransactionRecord)}
     with Session(engine) as db:
         def add(model, **values):
             if model in historical_tables:
@@ -112,7 +112,7 @@ def _business_rows(path):
         )]
         result = {}
         for table in tables:
-            names = [r[1] for r in connection.execute(f'PRAGMA table_info("{table}")') if r[1] != 'period_type']
+            names = [r[1] for r in connection.execute(f'PRAGMA table_info("{table}")') if r[1] not in ('period_type', 'void_reason')]
             projection = ','.join(f'"{name}"' for name in names)
             condition = "WHERE key != 'settlement_cycle'" if table == 'app_settings' else ''
             result[table] = connection.execute(f'SELECT {projection} FROM "{table}" {condition} ORDER BY rowid').fetchall()
@@ -133,7 +133,7 @@ def test_upgrade_preserves_skipped_history_and_locks_every_used_cash_date(tmp_pa
         before[table] = [row[:3] + row[4:] for row in before[table]]
     after['attachments'] = [row[:-1] for row in after['attachments']]
     assert after == before
-    assert len(_trigger_sql(settings.database_path)) == 68
+    assert len(_trigger_sql(settings.database_path)) == 70
     assert workflow_trigger_sql_is_current(_trigger_sql(settings.database_path))
     engine = create_engine(settings.database_url)
     with Session(engine) as db:

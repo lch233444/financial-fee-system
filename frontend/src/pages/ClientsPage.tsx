@@ -5,7 +5,7 @@ import ChineseDateInput from "../ChineseDateInput";
 import SearchableSelect from "../SearchableSelect";
 import { FormEvent, useEffect, useRef, useState } from "react";
 import { Trash2 } from "lucide-react";
-import { api, postJson } from "../api";
+import { api, patchJson, postJson } from "../api";
 import { EmptyState, ErrorBanner, Field, PageHeader, Panel, StatusBadge, Pagination, Loading, WorkflowSection } from "../components";
 import { useApiList, usePagination } from "../hooks";
 import { useFormAction } from "../useFormAction";
@@ -25,6 +25,8 @@ export default function ClientsPage({ notify, initialYear = "2026", initialQuart
   const [importerBusy, setImporterBusy] = useState(false);
   const [creationMode, setCreationMode] = useState<"client-auto" | "client-manual-entry">("client-auto");
   const [detailId, setDetailId] = useState<number | null>(null);
+  const [editingClientName, setEditingClientName] = useState(false);
+  const detailClient = clients.data.find((client) => client.id === detailId);
   const [manualStep, setManualStep] = useState<"manual-client" | "manual-account">("manual-client");
   const [view, setView] = useState<"query" | "create">("query");
   const [filters, setFilters] = useState({ ...defaultRecordFilters, year: initialYear, quarter: isAnnualDataset() ? "" : initialQuarter });
@@ -71,6 +73,20 @@ export default function ClientsPage({ notify, initialYear = "2026", initialQuart
     });
   }
 
+  function submitClientName(event: FormEvent<HTMLFormElement>, client: Client) {
+    return formAction.submit(event, {
+      save: (data) => {
+        const name = String(data.get("name") ?? "").trim();
+        if (!name || name.length > 200) throw new Error("请填写1至200个字符的客户姓名。");
+        if (name === client.name) throw new Error("客户姓名尚未更改。");
+        return patchJson("/api/clients/" + client.id, { name });
+      },
+      afterSave: () => setEditingClientName(false),
+      refresh: () => Promise.all([clients.reload(), accounts.reload()]),
+      message: "客户姓名已更新",
+    });
+  }
+
   async function deleteProfile(kind: "客户" | "子账户", path: string, id: number, label: string) {
     if (deleteBusyRef.current) return;
     const warning = kind === "客户"
@@ -112,7 +128,7 @@ export default function ClientsPage({ notify, initialYear = "2026", initialQuart
       type="button"
       title={`删除${kind}`}
       aria-label={`删除${kind} ${label}`}
-      disabled={Boolean(deletingKey)}
+      disabled={formAction.pending || Boolean(deletingKey)}
       onClick={() => void deleteProfile(kind, path, id, label)}
     >
       <Trash2 size={14} />
@@ -127,7 +143,7 @@ export default function ClientsPage({ notify, initialYear = "2026", initialQuart
   return (
     <div className="workflow-page">
       <PageHeader title="客户与账户" subtitle="管理客户资料与独立收费账户。首次办理先新增客户，已有客户可直接查询。" />
-      <div className="tabs workflow-tabs" role="group" aria-label="客户功能"><button type="button" className={view === "query" ? "active" : ""} aria-pressed={view === "query"} disabled={importerBusy || formAction.pending || Boolean(deletingKey)} onClick={() => { setView("query"); setAccountClientId(""); }}>查询信息</button><button type="button" className={view === "create" ? "active" : ""} aria-pressed={view === "create"} disabled={importerBusy || formAction.pending || Boolean(deletingKey)} onClick={() => { setView("create"); setFilters((current) => ({ ...current, clientId: "" })); }}>新增客户</button></div>
+      <div className="tabs workflow-tabs" role="group" aria-label="客户功能"><button type="button" className={view === "query" ? "active" : ""} aria-pressed={view === "query"} disabled={importerBusy || formAction.pending || Boolean(deletingKey)} onClick={() => { setView("query"); setAccountClientId(""); }}>查询信息</button><button type="button" className={view === "create" ? "active" : ""} aria-pressed={view === "create"} disabled={importerBusy || formAction.pending || Boolean(deletingKey)} onClick={() => { setView("create"); setEditingClientName(false); setFilters((current) => ({ ...current, clientId: "" })); }}>新增客户</button></div>
       {error ? <ErrorBanner message={error} /> : null}
       <div hidden={view !== "query" || detailId !== null}>
       {view === "query" ? <Panel id="client-directory" title="客户与账户清单" subtitle={queryScope === "all" ? cycleText("全部客户档案，不受年／季度限制；选择客户后查看账户，空档案仍按原有规则删除。") : "所选期间实际受管客户；中介人及收费计划显示当前档案关系，无收费或尚未出账单也计入。"}>
@@ -146,7 +162,7 @@ export default function ClientsPage({ notify, initialYear = "2026", initialQuart
               const planNames = [...new Set(rows.map((account) => account.fee_plan_name || "待补全收费计划"))];
 
               return <article className="client-card" key={client.id}>
-                <header><div className="client-card-copy"><strong>{client.name}</strong><span>中介人：{client.fc_name || "待确认中介人"}</span><span>收费计划：{planNames.join("、") || "尚无账户"}</span></div><div className="client-card-actions"><StatusBadge value={client.status} /><button type="button" onClick={() => setDetailId(client.id)}>查看账户</button>{queryScope === "all" ? deleteButton("客户", "/api/clients", client.id, clientIdentityLabel(client, clients.data, accounts.data)) : null}</div></header>
+                <header><div className="client-card-copy"><strong>{client.name}</strong><span>中介人：{client.fc_name || "待确认中介人"}</span><span>收费计划：{planNames.join("、") || "尚无账户"}</span></div><div className="client-card-actions"><StatusBadge value={client.status} /><button type="button" onClick={() => { setDetailId(client.id); setEditingClientName(false); }}>查看账户</button>{queryScope === "all" ? deleteButton("客户", "/api/clients", client.id, clientIdentityLabel(client, clients.data, accounts.data)) : null}</div></header>
 
               </article>;
             })}
@@ -155,7 +171,27 @@ export default function ClientsPage({ notify, initialYear = "2026", initialQuart
         <Pagination {...clientPages} />
       </Panel> : null}
       </div>
-      {view === "query" && detailId !== null ? <><DetailBack title={clients.data.find((item) => item.id === detailId)?.name || "客户账户"} disabled={Boolean(deletingKey)} onBack={() => setDetailId(null)} /><Panel title="账户资料">{accountTable(filteredAccounts.filter((item) => item.client_id === detailId))}</Panel></> : null}
+      {view === "query" && detailId !== null ? <>
+        <DetailBack title={detailClient?.name || "客户账户"} disabled={formAction.pending || Boolean(deletingKey)}
+          onBack={() => { setDetailId(null); setEditingClientName(false); }}
+          action={detailClient ? <button type="button" className="secondary"
+            aria-expanded={editingClientName} aria-controls={editingClientName ? "client-name-editor" : undefined}
+            disabled={editingClientName || formAction.pending || Boolean(deletingKey)}
+            onClick={() => { setEditingClientName(true); setLocalError(""); }}>修改姓名</button> : null} />
+        {detailClient && editingClientName ? <Panel id="client-name-editor" title="修改客户姓名">
+          <form key={detailClient.id} className="form-grid" onSubmit={(event) => void submitClientName(event, detailClient)}>
+            <Field label="客户姓名" hint="更正此档案的姓名。已有关联账户会继续归在此档案。">
+              <input name="name" defaultValue={detailClient.name} maxLength={200} required autoFocus disabled={formAction.pending} />
+            </Field>
+            <div className="form-actions">
+              <button type="button" className="secondary" disabled={formAction.pending}
+                onClick={() => { setEditingClientName(false); setLocalError(""); }}>取消</button>
+              <button type="submit" className="primary" disabled={formAction.pending}>{formAction.pending ? "正在保存…" : "保存姓名"}</button>
+            </div>
+          </form>
+        </Panel> : null}
+        <Panel title="账户资料">{accountTable(filteredAccounts.filter((item) => item.client_id === detailId))}</Panel>
+      </> : null}
 
       <div hidden={view !== "create"}>
       <TaskTabs label="建档方式" value={creationMode} onChange={setCreationMode} disabled={importerBusy || formAction.pending || Boolean(deletingKey)} items={[
@@ -163,7 +199,7 @@ export default function ClientsPage({ notify, initialYear = "2026", initialQuart
         { id: "client-manual-entry", label: "手动导入", detail: "直接填写客户与账户资料" },
       ]} />
       <TaskView id="client-auto" active={creationMode === "client-auto"}>
-      {view === "create" ? <WorkflowSection compact id="client-import" title="自动导入" description="上传原件 → 选择导入记录 → 核对资料并确认。确认成功后，可在查询信息中查看客户及账户。"><ImportsPage notify={notify} onBusyChange={setImporterBusy} embedded guided title="新增客户自动导入" onConfirmed={async () => { await Promise.all([clients.reload(), accounts.reload()]); }} /></WorkflowSection> : null}
+      {view === "create" ? <WorkflowSection compact id="client-import" title="自动导入" description="上传原件 → 选择导入记录 → 核对资料并确认。确认成功后，可在查询信息中查看客户及账户。"><ImportsPage notify={notify} onBusyChange={setImporterBusy} embedded guided aiAssistantEnabled={false} title="新增客户自动导入" onConfirmed={async () => { await Promise.all([clients.reload(), accounts.reload()]); }} /></WorkflowSection> : null}
       </TaskView>
       <TaskView id="client-manual-entry" active={creationMode === "client-manual-entry"}>
       <WorkflowSection compact id="client-manual" title="手动导入" description="新客户先建立客户档案，再建立账户；已有客户可直接选择其档案新增账户。">

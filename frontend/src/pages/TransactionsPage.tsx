@@ -14,7 +14,7 @@ import { accountIdentityLabel, accountIdentityDetail, formatDate, formatDateTime
 import type { Account, BalanceSnapshot, Client, FC, FeePlan, Settlement } from "../types";
 
 const ImportsPage = lazy(() => import("./ImportsPage"));
-type Transaction = { id: number; account_id: number; account_number: string; transaction_date: string; transaction_type: string; amount: string; remark?: string; remark_note?: string; attachment_ids?: number[]; superseded_attachment_ids?: number[]; evidence_complete: boolean; evidence_count: number; correction_allowed: boolean; locked_settlement_id: number | null };
+type Transaction = { id: number; account_id: number; account_number: string; transaction_date: string; transaction_type: string; amount: string; remark?: string; remark_note?: string; attachment_ids?: number[]; superseded_attachment_ids?: number[]; evidence_complete: boolean; evidence_count: number; correction_allowed: boolean; void_allowed: boolean; void_reason: string | null; locked_settlement_id: number | null };
 type Attachment = { id: number; entity_type: string; entity_id: number | null; original_name: string; size_bytes: number; created_at: string; superseded?: boolean };
 type Supplement = { type: "SNAPSHOT" | "TRANSACTION"; id: number; label: string };
 
@@ -58,13 +58,15 @@ export default function TransactionsPage({ notify }: { notify: (message: string)
   const [showImporter, setShowImporter] = useState(false);
   const [transactionType, setTransactionType] = useState("MONTHLY_CONTRIBUTION");
   const [editingTransaction, setEditingTransaction] = useState<Transaction | null>(null);
+  const [voidingTransaction, setVoidingTransaction] = useState<Transaction | null>(null);
   const [editType, setEditType] = useState("MONTHLY_CONTRIBUTION");
   const [supplement, setSupplement] = useState<Supplement | null>(null);
   const transactionAction = useFormAction(setLocalError, notify);
   const snapshotAction = useFormAction(setLocalError, notify);
   const correctionAction = useFormAction(setLocalError, notify);
+  const voidAction = useFormAction(setLocalError, notify);
   const supplementAction = useFormAction(setLocalError, notify);
-  const busy = importerBusy || transactionAction.pending || snapshotAction.pending || correctionAction.pending || supplementAction.pending;
+  const busy = importerBusy || transactionAction.pending || snapshotAction.pending || correctionAction.pending || voidAction.pending || supplementAction.pending;
   const error = localError || clients.error || fcs.error || plans.error || accounts.error || transactions.error || snapshots.error || attachments.error || settlements.error;
   const accountById = useMemo(() => new Map(accounts.data.map((item) => [item.id, item])), [accounts.data]);
   const selectedClient = clients.data.find((item) => item.id === Number(filters.clientId));
@@ -84,7 +86,8 @@ export default function TransactionsPage({ notify }: { notify: (message: string)
   const refresh = () => Promise.all([transactions.reload(), snapshots.reload(), attachments.reload()]);
 
   function clearEntryAccounts() { setTransactionAccountId(""); setSnapshotAccountId(""); }
-  function clearDependentSelection() { setAccountId(""); clearEntryAccounts(); setPlatformId(""); setEditingTransaction(null); setSupplement(null); }
+  function clearRecordActions() { setEditingTransaction(null); setVoidingTransaction(null); setSupplement(null); }
+  function clearDependentSelection() { setAccountId(""); clearEntryAccounts(); setPlatformId(""); clearRecordActions(); }
   function recordProofs(type: string, id: number) {
     const transaction = type === "TRANSACTION" ? transactions.data.find((item) => item.id === id) : undefined;
     const relatedIds = new Set([...(transaction?.attachment_ids || []), ...(transaction?.superseded_attachment_ids || [])]);
@@ -106,7 +109,7 @@ export default function TransactionsPage({ notify }: { notify: (message: string)
         const attachmentIds = await uploadProofs(data, "TRANSACTION", true);
         return postJson("/api/transactions", { account_id: Number(data.get("account_id")), transaction_date: data.get("date"),
           transaction_type: data.get("type"), amount: data.get("amount"), remark: data.get("remark") || null, attachment_ids: attachmentIds });
-      }, afterSave: () => { setTransactionType("MONTHLY_CONTRIBUTION"); setTransactionAccountId(""); }, refresh, message: "资金记录与凭证已一并保存",
+      }, afterSave: () => setTransactionType("MONTHLY_CONTRIBUTION"), refresh, message: "资金记录与凭证已一并保存",
     });
   }
   function submitSnapshot(event: FormEvent<HTMLFormElement>) {
@@ -128,6 +131,15 @@ export default function TransactionsPage({ notify }: { notify: (message: string)
           amount: data.get("amount"), remark: data.get("remark") || null, correction_reason: data.get("correction_reason"),
           ...(attachmentIds.length ? { attachment_ids: attachmentIds } : {}) });
       }, afterSave: () => setEditingTransaction(null), refresh, message: "更正已保存，原凭证及更正记录继续保留",
+    });
+  }
+  function submitVoid(event: FormEvent<HTMLFormElement>) {
+    if (!voidingTransaction) { event.preventDefault(); return; }
+    return voidAction.submit(event, {
+      save: (data) => postJson("/api/transactions/" + voidingTransaction.id + "/void", { reason: data.get("reason") }),
+      afterSave: () => setVoidingTransaction(null),
+      refresh,
+      message: "供款已撤销，请重新计算受影响的结算草稿",
     });
   }
   function submitSupplement(event: FormEvent<HTMLFormElement>) {
@@ -156,8 +168,8 @@ export default function TransactionsPage({ notify }: { notify: (message: string)
     <Panel id="cash-context" title="选择客户与期间">
 
       <RecordFilters value={filters} onChange={(next) => { setFilters(next); clearDependentSelection(); }} clients={clients.data} accounts={accounts.data} fcs={fcs.data} plans={plans.data} disabled={busy} clientLabel="资金与余额客户">
-        <Field label="投资平台"><select disabled={!filters.clientId || busy} value={platformId} onChange={(event) => { setPlatformId(event.target.value); setAccountId(""); clearEntryAccounts(); setEditingTransaction(null); setSupplement(null); }}><option value="">全部投资平台</option>{platformOptions.map(([id, name]) => <option key={id} value={id}>{name}</option>)}</select></Field>
-        <Field label="子账户"><select disabled={!filters.clientId || busy} value={accountId} onChange={(event) => { setAccountId(event.target.value); clearEntryAccounts(); setEditingTransaction(null); setSupplement(null); }}><option value="">全部账户</option>{availableAccounts.map((item) => <option key={item.id} value={item.id}>{accountIdentityLabel(item)}</option>)}</select></Field>
+        <Field label="投资平台"><select disabled={!filters.clientId || busy} value={platformId} onChange={(event) => { setPlatformId(event.target.value); setAccountId(""); clearEntryAccounts(); clearRecordActions(); }}><option value="">全部投资平台</option>{platformOptions.map(([id, name]) => <option key={id} value={id}>{name}</option>)}</select></Field>
+        <Field label="子账户"><select disabled={!filters.clientId || busy} value={accountId} onChange={(event) => { setAccountId(event.target.value); clearEntryAccounts(); clearRecordActions(); }}><option value="">全部账户</option>{availableAccounts.map((item) => <option key={item.id} value={item.id}>{accountIdentityLabel(item)}</option>)}</select></Field>
       </RecordFilters>
     </Panel>
     <TaskView id="cash-query" active={task === "cash-query" && Boolean(filters.clientId)}>
@@ -168,8 +180,11 @@ export default function TransactionsPage({ notify }: { notify: (message: string)
           <td>{formatDate(item.transaction_date)}</td><td>{identity(item.account_id, item.account_number)}</td><td>{transactionLabels[item.transaction_type] || item.transaction_type}</td><td><Money value={item.amount} /></td>
           <td>{recordProofs("TRANSACTION", item.id).length ? <button className="text-link" type="button" onClick={() => showProofs("TRANSACTION", item.id)}>查看原件</button> : "待补凭证"}</td>
           <td className="record-remark">{item.remark?.replace(/到账日期：(\d{4}-\d{2}-\d{2})/, (_, date: string) => `到账日期：${formatDate(date)}`) || "—"}</td>
-          <td>{item.correction_allowed ? <button className="ghost" type="button" disabled={busy} onClick={() => { setEditingTransaction(item); setEditType(item.transaction_type); setSupplement(null); setLocalError(""); }}>更正</button> : <small className="cell-note">已由结算 #{item.locked_settlement_id} 锁定</small>}
-            {!item.evidence_complete ? <button className="ghost" type="button" disabled={busy} onClick={() => setSupplement({ type: "TRANSACTION", id: item.id, label: `${formatDate(item.transaction_date)} · ${item.account_number} · 港币 ${item.amount}` })}>补存凭证</button> : null}</td>
+          <td>{item.void_reason ? <><strong>已撤销</strong><small className="cell-note">撤销原因：{item.void_reason}</small></> : <>
+            {item.correction_allowed ? <button className="ghost" type="button" disabled={busy} onClick={() => { clearRecordActions(); setEditingTransaction(item); setEditType(item.transaction_type); setLocalError(""); }}>更正</button> : <small className="cell-note">已由结算 #{item.locked_settlement_id} 锁定</small>}
+            {item.void_allowed ? <button className="danger" type="button" disabled={busy} onClick={() => { clearRecordActions(); setVoidingTransaction(item); setLocalError(""); }}>撤销误录</button> : null}
+            {!item.evidence_complete ? <button className="ghost" type="button" disabled={busy} onClick={() => { clearRecordActions(); setSupplement({ type: "TRANSACTION", id: item.id, label: `${formatDate(item.transaction_date)} · ${item.account_number} · 港币 ${item.amount}` }); }}>补存凭证</button> : null}
+          </>}</td>
         </tr>)}</tbody></table></div> : <EmptyState title={filters.clientId ? "当前筛选没有资金记录" : "请先搜索并选定客户"} detail="选定客户和期间后查看供款、加款、取款记录。" />}
       </section>
       </TaskView>
@@ -190,6 +205,19 @@ export default function TransactionsPage({ notify }: { notify: (message: string)
         <Field label={editingTransaction.evidence_complete ? "替换凭证（可选、多份）" : "原始凭证（必填）"}><input name="files" type="file" multiple accept=".jpg,.jpeg,.png,.pdf,.xlsx,.xls,.csv" required={!editingTransaction.evidence_complete} disabled={busy} /></Field>
         <div className="form-actions"><button className="primary" type="submit" disabled={busy}>{correctionAction.pending ? "保存更正中…" : "保存更正"}</button><button className="ghost" type="button" disabled={busy} onClick={() => setEditingTransaction(null)}>取消</button></div>
       </form></section> : null}
+      {voidingTransaction ? <section className="record-section" aria-labelledby="void-transaction-heading">
+        <h3 id="void-transaction-heading">撤销供款</h3>
+        <p>{identity(voidingTransaction.account_id, voidingTransaction.account_number)}</p>
+        <p>{formatDate(voidingTransaction.transaction_date)} · <Money value={voidingTransaction.amount} /></p>
+        <p>撤销后这笔供款不再参与结算，原记录和凭证继续保留。如有受影响的结算草稿，请重新计算。</p>
+        <form className="form-grid" key={voidingTransaction.id} onSubmit={(event) => void submitVoid(event)}>
+          <Field label="撤销原因"><textarea name="reason" rows={2} minLength={2} maxLength={500} required autoFocus disabled={busy} /></Field>
+          <div className="form-actions">
+            <button className="danger" type="submit" disabled={busy}>{voidAction.pending ? "撤销中…" : "确认撤销"}</button>
+            <button className="ghost" type="button" disabled={busy} onClick={() => setVoidingTransaction(null)}>取消</button>
+          </div>
+        </form>
+      </section> : null}
       {supplement ? <section className="record-section" aria-labelledby="supplement-heading"><h3 id="supplement-heading">补存历史凭证</h3><p>{supplement.label}</p><form className="inline-form" onSubmit={(event) => void submitSupplement(event)}><Field label="原始凭证"><input name="file" type="file" accept={supplement.type === "SNAPSHOT" ? ".jpg,.jpeg,.png" : ".jpg,.jpeg,.png,.pdf,.xlsx,.xls,.csv"} required disabled={busy} /></Field><button className="secondary" disabled={busy} type="submit">上传到本条记录</button><button className="ghost" type="button" disabled={busy} onClick={() => setSupplement(null)}>取消</button></form></section> : null}
     </Panel>
     </TaskView>
@@ -211,11 +239,11 @@ export default function TransactionsPage({ notify }: { notify: (message: string)
     </Panel>
     </TaskView>
     <TaskView id="cash-entry" active={task === "cash-entry"}>
-    <Panel id="cash-create" title="导入供款加款取款" subtitle="资金生效日期填写实际转账到账日；记录与凭证核对后一起提交。">
+    <Panel id="cash-create" title="导入供款加款取款" subtitle="BCT 积金易月供按凭证的基金分配日登记，加款按实际到账日登记。">
       <form className="form-grid" onSubmit={(event) => void submitTransaction(event)}>
         <WorkflowStep number={1} title="选择资金记录账户" detail={selectedClient ? `当前客户：${selectedClient.name}。请选择本次资金变动的账户。` : "请先在上方“选择客户与期间”选定客户，再选择本次资金记录的账户。"} />
         {accountSelect("transaction", busy)}
-        <WorkflowStep number={2} title="填写资金变动" detail="选择供款、加款或取款，并填写实际到账日期和金额。" />
+        <WorkflowStep number={2} title="填写资金变动" detail="选择供款、加款或取款，并填写资金生效日期和金额。" />
         <div className="workflow-fields"><Field label="资金生效日期"><input name="date" type="date" defaultValue={todayIso()} required disabled={busy || !filters.clientId} /></Field>
         <TransactionType value={transactionType} onChange={setTransactionType} disabled={busy || !filters.clientId} />
         <Field label="金额（港币）"><input name="amount" type="number" min="0.01" step="0.01" required disabled={busy || !filters.clientId} /></Field>
@@ -224,7 +252,7 @@ export default function TransactionsPage({ notify }: { notify: (message: string)
         <WorkflowStep number={3} title="附上凭证并核对保存" detail="加款须填写备注；记录与凭证核对后一起提交。" />
         <Field label="原始凭证（必填，可选多份）"><input name="files" type="file" multiple accept=".jpg,.jpeg,.png,.pdf,.xlsx,.xls,.csv" required disabled={busy || !filters.clientId} /></Field>
         <button className="primary" type="submit" disabled={busy || !filters.clientId}>{transactionAction.pending ? "保存中…" : "保存记录与凭证"}</button>
-        <p className="workflow-next">保存成功后：在“记录查询”核对资金记录及凭证；如日期不在当前查询期间，请调整年季筛选。</p>
+        <p className="workflow-next">保存后保留所选子账户，可继续登记下一笔。在“记录查询”可核对已存记录及凭证。</p>
       </form>
     </Panel>
     </TaskView>

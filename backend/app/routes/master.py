@@ -49,6 +49,7 @@ from ..schemas import (
     PlatformCreate,
     TransactionCreate,
     TransactionUpdate,
+    TransactionVoid,
 )
 
 
@@ -1009,7 +1010,9 @@ def list_transactions(account_id: int | None = None, db: Session = Depends(get_d
             "superseded_attachment_ids": [proof.id for proof in proofs if proof.superseded],
             "evidence_count": evidence_count,
             "evidence_complete": evidence_count > 0,
-            "correction_allowed": locked_settlement_id is None,
+            "void_reason": item.void_reason,
+            "void_allowed": item.void_reason is None and locked_settlement_id is None and item.transaction_type == "MONTHLY_CONTRIBUTION",
+            "correction_allowed": item.void_reason is None and locked_settlement_id is None,
             "locked_settlement_id": locked_settlement_id,
         })
     return result
@@ -1059,6 +1062,35 @@ def create_transaction(payload: TransactionCreate, db: Session = Depends(get_db)
     }
 
 
+@router.post("/transactions/{transaction_id}/void")
+def void_transaction(transaction_id: int, payload: TransactionVoid, db: Session = Depends(get_db)) -> dict:
+    _begin_immediate(db)
+    item = db.get(TransactionRecord, transaction_id)
+    if item is None:
+        raise HTTPException(status_code=404, detail="资金记录不存在")
+    if item.void_reason is not None:
+        raise HTTPException(status_code=409, detail="该笔供款已撤销，请刷新记录核对")
+    if item.transaction_type != "MONTHLY_CONTRIBUTION":
+        raise HTTPException(status_code=409, detail="只能撤销供款（月供）记录")
+    lock = transaction_locked_settlement_id(db, account_id=item.account_id, transaction_date=item.transaction_date)
+    if lock is not None:
+        raise HTTPException(status_code=409, detail=f"该笔供款已被结算 #{lock} 锁定，无法撤销")
+
+    db.add(AuditEvent(
+        action="TRANSACTION_VOIDED",
+        entity_type="TRANSACTION",
+        entity_id=item.id,
+        details_json={
+            "reason": payload.reason,
+            "before": _transaction_audit_values(item),
+            "attachment_ids": [proof.id for proof in transaction_attachments(db, item)],
+        },
+    ))
+    item.void_reason = payload.reason
+    _commit(db, "供款记录已被结算锁定，无法撤销")
+    return {"id": transaction_id, "void_reason": payload.reason}
+
+
 @router.patch("/transactions/{transaction_id}")
 def update_transaction(
     transaction_id: int,
@@ -1071,6 +1103,9 @@ def update_transaction(
         db.rollback()
         raise HTTPException(status_code=404, detail="资金记录不存在")
 
+    if item.void_reason is not None:
+        db.rollback()
+        raise HTTPException(status_code=409, detail="已撤销的资金记录不能更正")
     account = db.get(SubAccount, item.account_id)
     if account is None:
         db.rollback()

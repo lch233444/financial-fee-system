@@ -6,8 +6,9 @@ import pytest
 from sqlalchemy import event
 from sqlalchemy.engine import Engine
 
-from app.services.annual_period_contract import ANNUAL_REVISION, PERIOD_TRIGGER_SQL, annual_schema_is_current
+from app.services.annual_period_contract import PERIOD_TRIGGER_SQL, annual_schema_is_current
 from app.services.backup import validate_database_structure
+from app.services.transaction_void_contract import TRANSACTION_VOID_REVISION, VOID_TRIGGER_SQL
 from test_deletion_guard_migration import _settings, _alembic_config, _trigger_sql
 from test_workflow_guard_migration import _seed_history
 
@@ -32,12 +33,12 @@ def test_annual_migration_preserves_every_old_column_including_skipped_quarter_h
             assert db.execute(f'SELECT {columns[table]} FROM "{table}" {where} ORDER BY rowid').fetchall() == before[table]
         assert db.execute("SELECT DISTINCT period_type FROM quarterly_settlements").fetchall() == [('QUARTERLY',)]
         assert db.execute("SELECT value FROM app_settings WHERE key='settlement_cycle'").fetchone() == ('QUARTERLY',)
-        assert db.execute('SELECT version_num FROM alembic_version').fetchone() == (ANNUAL_REVISION,)
+        assert db.execute('SELECT version_num FROM alembic_version').fetchone() == (TRANSACTION_VOID_REVISION,)
         assert annual_schema_is_current(db)
         validate_database_structure(db)
         assert db.execute('PRAGMA foreign_key_check').fetchall() == []
     after = _trigger_sql(settings.database_path)
-    assert set(after) - set(triggers) == set(PERIOD_TRIGGER_SQL)
+    assert set(after) - set(triggers) == set(PERIOD_TRIGGER_SQL) | set(VOID_TRIGGER_SQL)
     assert {n for n in triggers if triggers[n] != after[n]} == {'trg_settlement_validate_finalize'}
 
 

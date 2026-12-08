@@ -3,7 +3,7 @@ import { expect, test, vi } from "vitest";
 import { completeProfile, profileRecords } from "./importProfileFixtures";
 import ImportsPage from "../src/pages/ImportsPage";
 
-function setup({ success = false, clientsFail = false, noAccounts = false } = {}) {
+function setup({ success = false, clientsFail = false, noAccounts = false, aiAssistantEnabled = true } = {}) {
   const extracted = { document_type: "empf_account_page", client_name: "SYNTHETIC CLIENT",
     account_number: "NEW-ACCOUNT", scheme_name: "SYNTHETIC SCHEME", as_of_date: "2026-06-30",
     total_balance: "1000.00", holdings: [] };
@@ -16,7 +16,7 @@ function setup({ success = false, clientsFail = false, noAccounts = false } = {}
   const submitted: Record<string, unknown>[] = [];
   let clientLoads = 0;
   const notify = vi.fn();
-  vi.stubGlobal("fetch", vi.fn(async (url: string, options?: RequestInit) => {
+  const fetcher = vi.fn(async (url: string, options?: RequestInit) => {
     if (url.endsWith("/confirm")) {
       submitted.push(JSON.parse(options?.body as string));
       return success ? new Response(JSON.stringify({ statement_import: { ...records[0], status: "CONFIRMED" },
@@ -31,10 +31,11 @@ function setup({ success = false, clientsFail = false, noAccounts = false } = {}
     return new Response(JSON.stringify(url === "/api/statement-imports" ? records
       : url === "/api/clients" ? clients : url === "/api/accounts" ? noAccounts ? [] : accounts
       : url === "/api/ai-assistant/status" ? { status: "unavailable" } : profileRecords[url] ?? []));
-  }));
+  });
+  vi.stubGlobal("fetch", fetcher);
   const onConfirmed = vi.fn();
-  render(<ImportsPage notify={notify} embedded onConfirmed={onConfirmed} />);
-  return { submitted, notify, onConfirmed, clientLoads: () => clientLoads };
+  render(<ImportsPage notify={notify} embedded aiAssistantEnabled={aiAssistantEnabled} onConfirmed={onConfirmed} />);
+  return { submitted, notify, onConfirmed, fetcher, clientLoads: () => clientLoads };
 }
 
 async function openFirst() {
@@ -49,6 +50,18 @@ function chooseCustomer(id: number) {
   fireEvent.click(screen.getByRole("option", { name: new RegExp(`EXISTING-${id}`) }));
   completeProfile();
 }
+
+test("关闭自动建档中的智能辅助入口时不检查登录，仍可确认本地识别", async () => {
+  const { fetcher, submitted } = setup({ success: true, aiAssistantEnabled: false });
+  const save = await openFirst();
+  expect(screen.queryByRole("region", { name: "智能辅助识别" })).toBeNull();
+  expect(screen.queryByText(/尚未运行智能辅助/)).toBeNull();
+  expect(screen.getByRole("button", { name: "重新执行本地文字识别" })).toBeTruthy();
+  chooseCustomer(11);
+  fireEvent.click(save);
+  await waitFor(() => expect(submitted).toHaveLength(1));
+  expect(fetcher.mock.calls.some(([url]) => url.startsWith("/api/ai-assistant") || url.endsWith("/ai-recognize"))).toBe(false);
+});
 
 test("新账户遇同名档案必须明确客户归属，提交客户ID并刷新清单", async () => {
   const { submitted, notify, onConfirmed, clientLoads } = setup({ success: true });

@@ -18,6 +18,7 @@ from app.models import Client, InvoiceMonthlySequence
 from app.services import backup, datasets
 from app.services.browser_sessions import BrowserSessions
 from app.services.finance_meeting_contract import MEETING_REVISION
+from app.services.annual_period_contract import ANNUAL_REVISION
 from app.services.entity_ids import allocate_entity_id
 from test_deletion_guard_migration import _alembic_config
 
@@ -101,19 +102,27 @@ def test_switch_persistence_and_failed_catalog_write_leave_active_unchanged(work
     assert restored.path(other) == settings.data_root
 
 
-def old_package(tmp_path, version):
+def old_package(tmp_path, version, cycle="QUARTERLY"):
     settings = config.Settings(data_root=tmp_path / "legacy", codex_home=tmp_path / "old-codex", testing=True)
     settings.ensure_directories()
     with config.using_settings(settings):
-        command.upgrade(_alembic_config(settings), "d016f0ee1160" if version in {"1.1.6", "1.2.0"} else MEETING_REVISION)
+        revision = (ANNUAL_REVISION if version in {"1.3.0", "1.3.1"} else
+                    "d016f0ee1160" if version in {"1.1.6", "1.2.0"} else MEETING_REVISION)
+        command.upgrade(_alembic_config(settings), revision)
     with closing(sqlite3.connect(settings.database_path)) as db:
         db.execute("INSERT INTO clients(id,name,status,created_at,updated_at) VALUES (1,'legacy customer','DRAFT','2026-10-23','2026-10-23')")
         db.execute("UPDATE app_settings SET value='1' WHERE key='id_high_water.clients'")
+        if revision == ANNUAL_REVISION:
+            db.execute("UPDATE app_settings SET value=? WHERE key='settlement_cycle'", (cycle,))
         db.commit()
     payload = settings.database_path.read_bytes()
     manifest = {"format": backup.BACKUP_FORMAT, "version": 1, "app_version": version,
                 "snapshot_period": {"year": 2026, "quarter": 4}, "created_at": "2026-10-23T00:00:00",
                 "files": [{"path": "database/financial_system.sqlite3", "sha256": hashlib.sha256(payload).hexdigest()}]}
+    if revision == ANNUAL_REVISION:
+        manifest["settlement_cycle"] = cycle
+        if cycle == "ANNUAL":
+            manifest["snapshot_period"]["quarter"] = 0
     package = tmp_path / "old.zip"
     with zipfile.ZipFile(package, "w") as archive:
         archive.writestr("manifest.json", json.dumps(manifest))
@@ -240,18 +249,16 @@ def test_restore_only_replaces_selected_dataset(workspace):
     assert client.get("/api/clients", headers=headers(manager)).json()[0]["name"] == "Primary retained"
 
 
+@pytest.mark.parametrize("version", ["1.3.0", "1.3.1"])
 @pytest.mark.parametrize("cycle", ["QUARTERLY", "ANNUAL"])
-def test_130_package_retains_cycle_and_independent_records(workspace, monkeypatch, cycle):
+def test_annual_schema_package_retains_cycle_and_independent_records(workspace, tmp_path, version, cycle):
     client, manager, settings = workspace
-    source = client.post("/api/datasets", json={"name": "source", "settlement_cycle": cycle}, headers=headers(manager)).json()["id"]
-    assert client.post("/api/datasets/switch", json={"id": source}, headers=headers(manager)).status_code == 200
-    assert client.post("/api/clients", json={"name": "130 customer"}, headers=headers(manager)).status_code == 201
-    with monkeypatch.context() as legacy:
-        legacy.setattr(backup, "APP_VERSION", "1.3.0")
-        package = backup.create_backup()
+    source = manager.active
+    assert client.post("/api/clients", json={"name": "current customer"}, headers=headers(manager)).status_code == 201
+    package = old_package(tmp_path, version, cycle)
     original_bytes = package.read_bytes()
-    response = client.post("/api/datasets/import", data={"name": "imported 130"},
-                           files={"file": ("130.zip", original_bytes)}, headers=headers(manager))
+    response = client.post("/api/datasets/import", data={"name": "imported previous"},
+                           files={"file": ("previous.zip", original_bytes)}, headers=headers(manager))
     assert response.status_code == 200, response.text
     imported = response.json()["id"]
     assert imported != source
@@ -259,7 +266,7 @@ def test_130_package_retains_cycle_and_independent_records(workspace, monkeypatc
     switched = client.post("/api/datasets/switch", json={"id": imported}, headers=headers(manager))
     assert switched.status_code == 200, switched.text
     assert switched.json()["settlement_cycle"] == cycle
-    assert client.get("/api/clients", headers=headers(manager)).json()[0]["name"] == "130 customer"
+    assert client.get("/api/clients", headers=headers(manager)).json()[0]["name"] == "legacy customer"
     assert client.post("/api/clients", json={"name": "clone only"}, headers=headers(manager)).status_code == 201
     assert client.post("/api/datasets/switch", json={"id": source}, headers=headers(manager)).status_code == 200
-    assert len(client.get("/api/clients", headers=headers(manager)).json()) == 1
+    assert [c["name"] for c in client.get("/api/clients", headers=headers(manager)).json()] == ["current customer"]

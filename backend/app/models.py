@@ -135,6 +135,8 @@ class TransactionRecord(TimestampMixin, Base):
     remark: Mapped[str | None] = mapped_column(Text)
     attachment_id: Mapped[int | None] = mapped_column(ForeignKey("attachments.id", ondelete="SET NULL"))
 
+    void_reason: Mapped[str | None] = mapped_column(String(500))
+
     account: Mapped[SubAccount] = relationship()
 
 

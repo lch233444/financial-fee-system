@@ -33,7 +33,8 @@ def test_migration_removes_only_codes_and_keeps_legacy_financial_rows(tmp_path, 
         assert meeting_schema_is_current(db)
         validate_database_structure(db)
         for table, rows in before.items():
-            assert db.execute(f'SELECT * FROM {table}').fetchall() == rows
+            actual = db.execute(f'SELECT * FROM {table}').fetchall()
+            assert actual == ([(*row, None) for row in rows] if table == 'transactions' else rows)
         assert db.execute('SELECT * FROM fcs').fetchall() == fc
         assert db.execute('SELECT * FROM fee_plans').fetchall() == plan
         assert db.execute('SELECT version_num FROM alembic_version').fetchone() == (CURRENT_DATABASE_REVISION,)

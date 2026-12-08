@@ -246,10 +246,13 @@ function DocumentRoutingNotice({ record }: { record: StatementImport }) {
   </div>;
 }
 
-export default function ImportsPage({ notify, embedded = false, guided = false, onConfirmed, onBusyChange, title = "导入季度结余" }: {
+type UploadItem = { file: File; state: "pending" | "uploaded" | "duplicate" | "failed"; error?: string; recordId?: number };
+
+export default function ImportsPage({ notify, embedded = false, guided = false, aiAssistantEnabled = true, onConfirmed, onBusyChange, title = "导入季度结余" }: {
   notify: (message: string) => void;
   embedded?: boolean;
   guided?: boolean;
+  aiAssistantEnabled?: boolean;
   onConfirmed?: () => void | Promise<void>;
   onBusyChange?: (busy: boolean) => void;
   title?: string;
@@ -270,6 +273,10 @@ export default function ImportsPage({ notify, embedded = false, guided = false, 
   const [previewDocument, setPreviewDocument] = useState<PreviewDocument | null>(null);
   useEffect(() => { setPreviewDocument(null); }, [selected?.id]);
   const [uploading, setUploading] = useState(false);
+  const [uploadItems, setUploadItems] = useState<UploadItem[]>([]);
+  const [uploadPaused, setUploadPaused] = useState(false);
+  const uploadBusy = useRef(false);
+  const carryAccount = useRef<{ clientId: string; accountId: string } | null>(null);
   const [recognizing, setRecognizing] = useState(false);
   const [reviewing, setReviewing] = useState(false);
   const [localError, setLocalError] = useState("");
@@ -291,6 +298,12 @@ export default function ImportsPage({ notify, embedded = false, guided = false, 
   const solDocumentType = aiValue(selected, "document_type");
   const usesSolBalanceClassification = localDocumentType === "unknown" && solDocumentType === "empf_account_page";
   const canReviewAsBalancePage = localDocumentType === "empf_account_page" || usesSolBalanceClassification;
+  const batchRecords = uploadItems.map((item) => item.recordId).filter((id): id is number => id !== undefined);
+  const visibleImportIds = new Set(filteredImports.map((record) => record.id));
+  const queue = selected && batchRecords.includes(selected.id)
+    ? [...new Set(batchRecords)].flatMap((id) => imports.data.filter((record) => record.id === id))
+    : imports.data.filter((record) => record.id === selected?.id || visibleImportIds.has(record.id));
+  const queueIndex = queue.findIndex((record) => record.id === selected?.id);
   const confirmedAccount = accounts.data.find((item) => item.id === selected?.confirmed_account_id);
   const confirmedSnapshot = snapshots.data.find((item) => item.id === selected?.confirmed_snapshot_id);
   const selectedExistingAccount = accounts.data.find((item) => item.id === Number(selectedAccountId) && item.client_id === Number(selectedClientId));
@@ -316,6 +329,7 @@ export default function ImportsPage({ notify, embedded = false, guided = false, 
   useEffect(() => () => { onBusyChange?.(false); }, [onBusyChange]);
 
   useEffect(() => {
+    if (!aiAssistantEnabled) return;
     getAiAssistantStatus()
       .then(setAssistant)
       .catch((err: Error) => setAssistant({
@@ -326,7 +340,7 @@ export default function ImportsPage({ notify, embedded = false, guided = false, 
         message: err.message,
       }))
       .finally(() => setAssistantLoading(false));
-  }, []);
+  }, [aiAssistantEnabled]);
 
   useEffect(() => {
     if (selected) {
@@ -339,45 +353,89 @@ export default function ImportsPage({ notify, embedded = false, guided = false, 
     setReviewValues(initialReviewValues(selected));
     setConflictsAcknowledged(false);
     setSolDocumentTypeReviewed(false);
-    setSelectedAccountId("");
-    setSelectedClientId("");
+    const account = carryAccount.current;
+    carryAccount.current = null;
+    setSelectedAccountId(account?.accountId || "");
+    setSelectedClientId(account?.clientId || "");
   }, [selected?.id]);
 
-  useEffect(() => {
-    // Keep the explicitly selected client while finance corrects the OCR name.
-    // A mismatching name blocks confirmation; account identity must be reselected.
-    setSelectedAccountId("");
-  }, [reviewValues.client_name]);
+  function updateReviewValue(key: ReviewKey, value: string) {
+    if ((key === "client_name" || key === "account_number" || key === "scheme_name") && value !== reviewValues[key]) {
+      setSelectedAccountId("");
+    }
+    setReviewValues((current) => ({ ...current, [key]: value }));
+  }
 
-  useEffect(() => {
-    setSelectedAccountId("");
-  }, [reviewValues.account_number, reviewValues.scheme_name]);
-
-  async function upload(event: FormEvent<HTMLFormElement>) {
-    event.preventDefault();
-    if (recognizing || reviewing || deletingId !== null) return;
+  async function uploadFiles(items: UploadItem[]) {
+    if (uploadBusy.current || statementWriteBusy) return;
+    uploadBusy.current = true;
     setUploading(true);
     setLocalError("");
+    setUploadItems(items);
+    setUploadPaused(false);
+    let first: StatementImport | null = null;
+    let recoveryPending = false;
+    const progress = [...items];
     try {
-      const data = new FormData(event.currentTarget);
-      const result = await api<StatementImport & { duplicate: boolean; upload_recovery_pending?: boolean }>("/api/statement-imports", { method: "POST", body: data });
-      await imports.reload();
-      setSelected(result);
-      setReviewOpen(true);
-      setReviewValues(initialReviewValues(result));
-      if (result.upload_recovery_pending) {
-        setLocalError("账单记录已安全处理，但上传对账标记仍待系统清理；请安全退出并重新启动，若仍有提示请停止操作并检查数据目录");
-        notify(result.duplicate
-          ? "已打开原记录；上传对账标记待重启清理"
-          : "本地文字识别已完成；上传对账标记待重启清理");
-      } else {
-        notify(result.duplicate ? "该文件已经上传，已打开原记录" : "本地文字识别已完成，可选择智能辅助识别后复核");
+      for (const [index, item] of items.entries()) {
+        if (item.state !== "pending" || recoveryPending) continue;
+        const form = new FormData();
+        form.set("file", item.file);
+        try {
+          const result = await api<StatementImport & { duplicate: boolean; upload_recovery_pending?: boolean }>("/api/statement-imports", { method: "POST", body: form });
+          first ??= result;
+          progress[index] = { file: item.file, state: result.duplicate ? "duplicate" : "uploaded", recordId: result.id };
+          recoveryPending = Boolean(result.upload_recovery_pending);
+          if (recoveryPending) setUploadPaused(true);
+        } catch (error) {
+          progress[index] = { file: item.file, state: "failed", error: error instanceof Error ? error.message : "上传失败" };
+        }
+        setUploadItems([...progress]);
       }
-    } catch (err) {
-      setLocalError(err instanceof Error ? err.message : "上传失败");
+      if (first) {
+        await imports.reload();
+        setSelected(first);
+        setReviewOpen(items.length === 1);
+        setReviewValues(initialReviewValues(first));
+      }
+      if (recoveryPending) {
+        setLocalError("上传对账标记待重启清理，本批已暂停。请安全退出并重启后继续。");
+      } else if (items.length === 1 && first) {
+        notify(progress[0].state === "duplicate" ? "该文件已经上传，已打开原记录"
+          : aiAssistantEnabled ? "本地文字识别已完成，可选择智能辅助识别后复核" : "本地文字识别已完成，请核对原件");
+      } else {
+        notify("批次已处理，请查看每份文件的结果");
+      }
     } finally {
+      uploadBusy.current = false;
       setUploading(false);
     }
+  }
+
+  function upload(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (uploadBusy.current || statementWriteBusy) return;
+    const form = event.currentTarget;
+    const input = form.elements.namedItem("file") as HTMLInputElement;
+    const files = Array.from(input.files || []);
+    if (!files.length) return;
+    void uploadFiles(files.map((file) => ({ file, state: "pending" }))).finally(() => form.reset());
+  }
+
+  function stepReview(offset: number) {
+    const next = queue[queueIndex + offset];
+    if (!next || statementWriteBusy) return;
+    const account = selectedExistingAccount || confirmedAccount;
+    const client = selectedClient || confirmedClient;
+    const values = initialReviewValues(next);
+    const sameIdentity = account && client
+      && normalizedName(values.client_name) === normalizedName(client.name)
+      && normalizedName(values.account_number) === normalizedName(account.account_number)
+      && Boolean(values.scheme_name && [account.scheme_name, account.platform_name]
+        .some((name) => name && normalizedName(name) === normalizedName(values.scheme_name)));
+    carryAccount.current = sameIdentity ? { accountId: String(account.id), clientId: String(client.id) } : null;
+    setLocalError("");
+    setSelected(next);
   }
 
   async function reparse() {
@@ -390,8 +448,10 @@ export default function ImportsPage({ notify, embedded = false, guided = false, 
       setReviewOpen(true);
       setReviewValues(initialReviewValues(result));
       setConflictsAcknowledged(false);
+      setSelectedAccountId("");
       await imports.reload();
-      notify(result.ai_recognition ? "本地文字识别已重新执行；将继续与原智能辅助结果比较，不会再次调用模型" : "本地文字识别已重新执行，可运行一次智能辅助识别");
+      notify(result.ai_recognition ? "本地文字识别已重新执行；将继续与原智能辅助结果比较，不会再次调用模型"
+        : aiAssistantEnabled ? "本地文字识别已重新执行，可运行一次智能辅助识别" : "本地文字识别已重新执行，请核对原件");
     } catch (err) {
       setLocalError(err instanceof Error ? err.message : "重新识别失败");
     } finally {
@@ -400,7 +460,7 @@ export default function ImportsPage({ notify, embedded = false, guided = false, 
   }
 
   async function runSol() {
-    if (!selected || !assistantReady || selected.ai_recognition || uploading || reviewing || deletingId !== null) return;
+    if (!aiAssistantEnabled || !selected || !assistantReady || selected.ai_recognition || uploading || reviewing || deletingId !== null) return;
     setRecognizing(true);
     setLocalError("");
     setConflictsAcknowledged(false);
@@ -419,7 +479,7 @@ export default function ImportsPage({ notify, embedded = false, guided = false, 
   }
 
   function chooseValue(key: ReviewKey, source: "local" | "ai") {
-    setReviewValues((current) => ({ ...current, [key]: source === "local" ? value(selected, key) : aiValue(selected, key) }));
+    updateReviewValue(key, source === "local" ? value(selected, key) : aiValue(selected, key));
   }
 
   async function deleteImport(record: StatementImport) {
@@ -593,15 +653,31 @@ export default function ImportsPage({ notify, embedded = false, guided = false, 
       <Panel id="statement-upload" step={guided ? "第1步 · 上传原件" : undefined} title={embedded ? title : "上传eMPF文件"} subtitle="支持账户余额页及供款凭证JPG、PNG、PDF；系统会先分类，单个文件不超过25MB">
         <form className="upload-box" onSubmit={(event) => void upload(event)}>
           <UploadCloud size={32} />
-          <div><strong>选择客人账单、余额页面或供款凭证</strong><span>先在本机分类并执行文字识别；非余额文件不会生成历史结余</span></div>
-          <input aria-label="选择账单文件" name="file" type="file" accept=".jpg,.jpeg,.png,.pdf" required />
-          <button className="primary" type="submit" disabled={statementWriteBusy}>{uploading ? "正在执行本地文字识别..." : "上传并本地识别"}</button>
+          <div><strong>选择一份或多份账单、余额页面或供款凭证</strong><span>先在本机分类并执行文字识别；非余额文件不会生成历史结余</span></div>
+          <input aria-label="选择账单文件" name="file" type="file" multiple accept=".jpg,.jpeg,.png,.pdf" required disabled={statementWriteBusy || uploadPaused} />
+          <button className="primary" type="submit" disabled={statementWriteBusy || uploadPaused}>{uploading ? "正在执行本地文字识别..." : "上传并本地识别"}</button>
         </form>
+        {uploadItems.length > 1 || uploadItems.some((item) => item.state === "failed") ? <div className="upload-progress">
+          <p role="status">已处理 {uploadItems.filter((item) => item.state !== "pending").length} / {uploadItems.length}</p>
+          <ul>{uploadItems.map((item, index) => <li key={index}><span>{item.file.name}</span> · {
+            item.state === "uploaded" ? "待复核" : item.state === "duplicate" ? "重复文件，保留原记录"
+            : item.state === "failed" ? item.error || "上传失败" : "待处理"
+          }</li>)}</ul>
+          {uploadItems.some((item) => item.state === "failed") ? <button type="button" className="secondary" disabled={statementWriteBusy || uploadPaused}
+            onClick={() => void uploadFiles(uploadItems.map((item) => item.state === "failed" ? { file: item.file, state: "pending" } : item))}>仅重试失败文件</button> : null}
+        </div> : null}
       </Panel>
 
       </div>
-      {reviewOpen ? <DetailBack label="返回导入记录" title={selected?.original_name || "核对资料"} disabled={statementWriteBusy} onBack={() => setReviewOpen(false)} /> : null}
-      <section hidden={!reviewOpen} aria-label="智能辅助识别" className="ai-assistant-compact">
+      {reviewOpen ? <>
+        <DetailBack label="返回导入记录" title={selected?.original_name || "核对资料"} disabled={statementWriteBusy} onBack={() => setReviewOpen(false)} />
+        {queueIndex >= 0 && queue.length > 1 ? <div className="statement-queue" role="group" aria-label="连续复核">
+          <button type="button" className="secondary" disabled={statementWriteBusy || queueIndex === 0} onClick={() => stepReview(-1)}>上一份</button>
+          <span aria-live="polite">{queueIndex + 1} / {queue.length}</span>
+          <button type="button" className="secondary" disabled={statementWriteBusy || queueIndex === queue.length - 1} onClick={() => stepReview(1)}>下一份</button>
+        </div> : null}
+      </> : null}
+      {aiAssistantEnabled ? <section hidden={!reviewOpen} aria-label="智能辅助识别" className="ai-assistant-compact">
           <BrainCircuit size={20} aria-hidden="true" />
           <div className="ai-assistant-summary">
             <h2>智能辅助识别</h2>
@@ -611,7 +687,7 @@ export default function ImportsPage({ notify, embedded = false, guided = false, 
           <button className="secondary" type="button" disabled={!selected || !assistantReady || statementWriteBusy || Boolean(selected?.ai_recognition) || selected?.status === "CONFIRMED"} onClick={() => void runSol()}>
             <Sparkles size={15} />{recognizing ? "智能辅助识别中..." : selected?.ai_recognition ? "智能辅助识别已完成" : "运行智能辅助识别"}
           </button>
-      </section>
+      </section> : null}
 
       <div hidden={reviewOpen} className="import-layout">
         <Panel id="statement-records" step={guided ? "第2步 · 选择导入记录" : undefined} title="导入记录" className="import-list-panel">
@@ -680,7 +756,7 @@ export default function ImportsPage({ notify, embedded = false, guided = false, 
                 </li>;
               })}</ul>
             </section> : recognized ? <div className="ai-review-clear" role="status"><CheckCircle2 size={18} aria-hidden="true" /><span>未发现待核对异常，一致字段已隐藏；请核对下方资料后确认。</span></div>
-              : selected.ai_recognition ? null : <div className="ai-not-run"><BrainCircuit size={18} aria-hidden="true" /><span>尚未运行智能辅助。本地文字识别结果仍可由财务人工复核；运行智能辅助前请确认可以将此账单发送至OpenAI。</span></div>}
+              : selected.ai_recognition || !aiAssistantEnabled ? null : <div className="ai-not-run"><BrainCircuit size={18} aria-hidden="true" /><span>尚未运行智能辅助。本地文字识别结果仍可由财务人工复核；运行智能辅助前请确认可以将此账单发送至OpenAI。</span></div>}
 
             <Field group label="客户归属" hint="同一位客户的不同账户归在同一个客户档案下；新增子账户时，请先选择已有客户。">
               <SearchableSelect label="选择已有客户" name="client_id" value={selectedClientId}
@@ -698,9 +774,9 @@ export default function ImportsPage({ notify, embedded = false, guided = false, 
               onChange={setSelectedAccountId}
               placeholder={selectedClient ? "选择已有账户 / 新增子账户" : "请先搜索并选定客户"} searchPlaceholder="搜索客户、账户号码或平台…"
               options={accounts.data.filter((item) => selectedClient && item.client_id === selectedClient.id).map((item) => ({ value: String(item.id), label: accountIdentityLabel(item) }))} /></Field>
-            <Field label="客户姓名" hint={confidence(selected, "client_name")}><input name="client_name" required value={reviewValues.client_name} onChange={(event) => setReviewValues((current) => ({ ...current, client_name: event.target.value }))} /></Field>
-            <Field label="账户号码" hint={confidence(selected, "account_number")}><input name="account_number" required value={reviewValues.account_number} onChange={(event) => setReviewValues((current) => ({ ...current, account_number: event.target.value }))} /></Field>
-            <Field label="平台计划名称"><input name="scheme_name" value={reviewValues.scheme_name} onChange={(event) => setReviewValues((current) => ({ ...current, scheme_name: event.target.value }))} /></Field>
+            <Field label="客户姓名" hint={confidence(selected, "client_name")}><input name="client_name" required value={reviewValues.client_name} onChange={(event) => updateReviewValue("client_name", event.target.value)} /></Field>
+            <Field label="账户号码" hint={confidence(selected, "account_number")}><input name="account_number" required value={reviewValues.account_number} onChange={(event) => updateReviewValue("account_number", event.target.value)} /></Field>
+            <Field label="平台计划名称"><input name="scheme_name" value={reviewValues.scheme_name} onChange={(event) => updateReviewValue("scheme_name", event.target.value)} /></Field>
             <Field label="受托机构（强积金计划受托机构）" hint="不是中介人，不参与账单编号"><input name="trustee" value={reviewValues.trustee} onChange={(event) => setReviewValues((current) => ({ ...current, trustee: event.target.value }))} /></Field>
             <Field label="结余日期" hint={confidence(selected, "as_of_date")}><ChineseDateInput aria-label="结余日期" name="as_of_date" required value={reviewValues.as_of_date} onValueChange={(date) => setReviewValues((current) => ({ ...current, as_of_date: date }))} /></Field>
             <Field label="总余额（港币）" hint={confidence(selected, "total_balance")}><input name="total_balance" type="number" min="0" step="0.01" required value={reviewValues.total_balance} onChange={(event) => setReviewValues((current) => ({ ...current, total_balance: event.target.value }))} /></Field>

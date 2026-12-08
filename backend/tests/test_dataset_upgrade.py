@@ -7,20 +7,23 @@ import pytest
 
 from app import config, database
 from app.services import backup
+from app.services.annual_period_contract import ANNUAL_REVISION
 from app.services.dataset_upgrade import upgrade_registered_dataset
 from test_datasets import workspace, headers
 from test_deletion_guard_migration import _alembic_config
 
 
-def old_registered(manager):
+def old_registered(manager, version='1.2.0', cycle='QUARTERLY'):
     identity = uuid4().hex
     settings = manager.settings_for(identity)
     settings.ensure_directories()
     with config.using_settings(settings):
-        command.upgrade(_alembic_config(settings), 'd016f0ee1160')
+        command.upgrade(_alembic_config(settings), ANNUAL_REVISION if version == '1.3.1' else 'd016f0ee1160')
     with closing(sqlite3.connect(settings.database_path)) as db:
         db.execute("INSERT INTO clients(id,name,status,created_at,updated_at) VALUES(1,'Keep old customer','DRAFT','2026-10-23','2026-10-23')")
         db.execute("UPDATE app_settings SET value='1' WHERE key='id_high_water.clients'")
+        if version == '1.3.1':
+            db.execute("UPDATE app_settings SET value=? WHERE key='settlement_cycle'", (cycle,))
         db.commit()
     (settings.data_root/'attachments'/'untouched.txt').write_bytes(b'original evidence')
     manager.entries.append({'id': identity, 'name': 'Registered old package'})
@@ -28,20 +31,21 @@ def old_registered(manager):
     return identity, settings
 
 
-def test_switch_registered_12_package_backs_up_rehearses_and_preserves(workspace):
-    client, manager, primary = workspace
-    identity, target = old_registered(manager)
-    original = target.database_path.read_bytes()
+@pytest.mark.parametrize("version,cycle", [("1.2.0","QUARTERLY"), ("1.3.1","QUARTERLY"), ("1.3.1","ANNUAL")])
+def test_switch_registered_old_package_backs_up_rehearses_and_preserves(workspace, version, cycle):
+    client, manager, _ = workspace
+    identity, target = old_registered(manager, version, cycle)
     response = client.post('/api/datasets/switch', headers=headers(manager), json={'id': identity})
     assert response.status_code == 200, response.text
-    assert response.json()['settlement_cycle'] == 'QUARTERLY'
+    assert response.json()['settlement_cycle'] == cycle
     assert client.get('/api/clients', headers=headers(manager)).json()[0]['name'] == 'Keep old customer'
     assert (target.data_root/'attachments'/'untouched.txt').read_bytes() == b'original evidence'
     packages = list((target.data_root/'backups').glob('*.zip'))
     assert len(packages) == 1
     with config.using_settings(target):
         manifest = backup.validate_backup(packages[0], target.data_root/'tmp'/'check-old', allow_upgrade=True)
-    assert manifest['app_version'] == '1.2.0'
+    assert manifest['app_version'] == version
+    assert manifest.get('settlement_cycle', 'QUARTERLY') == cycle
     assert not (target.data_root/'pending_restore.json').exists()
     with closing(sqlite3.connect(target.database_path)) as db:
         backup.validate_database_structure(db)

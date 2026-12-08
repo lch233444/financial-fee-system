@@ -183,6 +183,15 @@ class TransactionUpdate(BaseModel):
         return _require_meaningful_reason(value)
 
 
+class TransactionVoid(BaseModel):
+    reason: str = Field(min_length=2, max_length=500)
+
+    @field_validator("reason")
+    @classmethod
+    def validate_reason(cls, value: str) -> str:
+        return _require_meaningful_reason(value)
+
+
 class BalanceSnapshotCreate(BaseModel):
     account_id: int
     as_of_date: date

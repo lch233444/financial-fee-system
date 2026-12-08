@@ -10,6 +10,7 @@ def cash_flow_conditions(account_id: int, opening_date: date, closing_date: date
     """The opening snapshot already contains all cash effective on its own date."""
     return (
         TransactionRecord.account_id == account_id,
+        TransactionRecord.void_reason.is_(None),
         TransactionRecord.transaction_date > opening_date,
         TransactionRecord.transaction_date <= closing_date,
     )

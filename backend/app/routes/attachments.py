@@ -105,8 +105,12 @@ async def upload_attachment(
     # Recheck the target under the same write lock as the attachment insert.
     db.rollback()
     db.execute(text("BEGIN IMMEDIATE"))
-    if entity_id is not None and not db.get(model, entity_id):
-        raise HTTPException(status_code=404, detail="凭证关联记录不存在")
+    if entity_id is not None:
+        target = db.get(model, entity_id)
+        if target is None:
+            raise HTTPException(status_code=404, detail="凭证关联记录不存在")
+        if isinstance(target, TransactionRecord) and target.void_reason is not None:
+            raise HTTPException(status_code=409, detail="已撤销的资金记录不能补存凭证")
 
     digest = sha256_bytes(data)
     existing = db.scalar(

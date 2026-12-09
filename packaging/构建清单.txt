@@ -1,5 +1,5 @@
 金融计划收费计算系统 MVP 1.3.2 Windows运行版构建清单
-文档修订：2026-12-08。平台、构建源码及验收入口见项目说明书第12.47节。
+文档修订：2026-12-09。平台、构建源码及验收入口见项目说明书第12.47节。
 
 一、当前构建契约
 - 应用及Windows ProductVersion：1.3.2；FileVersion：1.3.2.0。
@@ -13,13 +13,13 @@
 - Tesseract版本5.5.3.20260724；tools/Tesseract-OCR/tesseract.exe：C66F0F12ED76F6AA455DAC97684BBC86756D6A732380BEE09122454CFDA3F420
 - packaging/tesseract-runtime.json固定95个实际OCR运行文件哈希，包括所有DLL、eng/osd语言及配置；复制为运行包Tesseract-OCR/runtime-manifest.json。安装文件不符即停止，不以修改清单绕过。
 - scripts/check-ocr-runtime.py先核对源组件及语言启动，打包后实际启动EXE，合成PNG/JPG/扫描PDF经上传接口验证账户、日期和余额仍为待复核；覆盖仅剩EXE、再次缺DLL缓存修复及原件reparse，不运行Sol。报告存docs/build-dependencies/ocr-smoke.json。
-- 本批临时路径预检采用F盘ASCII短根，深层恢复路径不得超过240字符。Windows源码720项通过；实际安装后的OCR生成图、零金额双语账单、备份恢复及退出检查通过。本轮重新执行PNG/JPG/扫描PDF与缓存修复验收，报告另行归档。
+- Windows 测试使用新的 F 盘短英文目录。恢复路径按实际最深用例预检，完整后端、前端和实际安装结果见随批交付清单。
 - 唯一Excel母版：新收费计划计算纯净版模板.xlsx；SHA-256：16A1197C6C2C843F58F766EC42041439D063FBBD4F6FF6D9002A947035871145
 - 主表示例、公式及Defer保留页不因构建重写；AI实际模型固定gpt-5.6-sol，兼容名称不改变该限制。
 - 客户PDF在Windows优先使用系统微软正黑体常规/粗体，回退微软雅黑及原有字体候选；不另行打包商业字体。英文含中文公司/客户资料时也须验证原名完整显示。
 
 二、执行顺序和产物
-- 常规完整构建入口scripts/build-windows.ps1。本批使用release/FinancialFeeSystem及全新F:/fsw27c构建临时根，逐模块后端和前端回归由构建脚本执行。实际日志及验收归档于F:/财务系统/开发验收/20261027_切包修复。
+- 常规完整构建入口为 scripts/build-windows.ps1，产物在 release/FinancialFeeSystem。构建和测试日志随本批交付验收清单归档。
 - 先test_system_backup.py，再按文件名执行其余完整后端测试；前端交互测试和生产构建由同一脚本先行执行。
 - Codex两个EXE、Tesseract、模板和版本任一校验失败即停止。不得通过更改文档哈希掩盖实际组件变更。
 - 包含完整运行依赖、前端资源、迁移文件、Tesseract、Codex、启动脚本，以及当前README、AGENTS、docs、发布说明和构建清单。
@@ -29,22 +29,22 @@
 
 三、交付门槛
 - 候选只连隔离合成数据；核对loopback、版本、API、全部静态文件、对应业务成功/拒绝路径及退出状态。
-- 涉及整套界面调整时核对各页桌面及窄屏的步骤、选择、弹窗与键盘；本批Windows实际程序验证24次连续切包、新建、跨页未保存拦截和旧页锁定，并检查年度及季度页面。未改变布局，1.3.0的1440/390宽度检查及旧八页视觉记录仅作历史证据。Mac实际程序验证PDF及业务API，不宣称同事实机交互验收。编译不替代实际视觉验收。
-- 同事分发均为空白系统。本机正式升级仅在完整备份、目标预检和三种安装包验收通过后执行；逐表记录与业务文件哈希在升级前、升级后及重启后一致。真实升级备份独立保存，不能混入候选或清理目录。
+- Windows 浏览器验收核对资金登记日期帮助。原生应用及安装后运行验收覆盖季度、年度、PDF、OCR、备份与切包。涉及整套界面时另核对桌面与窄屏。
+- 同事分发均为空白系统。正式 Windows 切换前执行数据备份、隔离恢复和候选验收，切换及重启后按表和文件哈希核对一致性。三种安装包分别完成平台验收后分发。真实备份独立保管。
 - 最终文档既核对源码/包内字节一致，也核对当前版本、路径、规则、链接及接手提示词内容时效。
 - 仅按精确清单清理本次候选、测试及已归档旧程序，保留真实数据、完整备份和回滚包；遇拒绝不换工具重试。
 - pnpm 11运行现有锁定依赖可设置pnpm_config_verify_deps_before_run=false；不要仅因应用版本变化自动重装。
 
 
 四、双端安装包
-macOS：macOS15及以上；requirements-macos-build.txt锁定Python构建依赖，prepare-macos-assets.py固定Codex与字体上游摘要，build-macos.py分别构建arm64/x86_64，assemble-macos.py通过必填--arch分别生成Apple芯片和Intel的独立DMG，每个包只含对应的原生程序与单架构启动器。Homebrew仅供构建阶段使用，运行包收集原生依赖并拒绝外部Homebrew绝对路径。两架构真实平台前端各148项通过、后端各719通过/1项Windows专用跳过；原生程序与DMG复制安装后的验收通过。
+macOS：macOS15及以上；requirements-macos-build.txt锁定Python构建依赖，prepare-macos-assets.py固定Codex与字体上游摘要，build-macos.py分别构建arm64/x86_64，assemble-macos.py通过必填--arch分别生成Apple芯片和Intel的独立DMG，每个包只含对应的原生程序与单架构启动器。Homebrew仅供构建阶段使用，运行包收集原生依赖并拒绝外部Homebrew绝对路径。两架构分别验证原生程序、DMG 挂载、首次启动与安装后运行，成绩见随批交付清单。
 
 Windows安装向导：64位Windows，使用官方NSIS3.13，SHA256 ba63dffc4410ee89193e1cb5a41989991bd77c61068da17e3156d136b7b0b3d8（官方ZIP）；scripts/build-windows-installer.py封装空白runtime，scripts/check-windows-installer.py验收实际安装、逐文件比对、合成业务、恢复及卸载保留额外数据。/NOINTEGRATION仅供隔离测试，不写用户快捷方式或安装注册项。
 
 字体封装须更新静态实例的PostScript名称，常规与粗体名称必须不同；最终PDF实际字体资源须分开。Mac首次启动测试见check-macos-first-launch.py。文档重封装通过workflow_dispatch的native_run_id选择已验收组件，组装脚本核对源码树差异，安全解包并重新签封完整应用，两个最终DMG运行测试不可省略。
 
 Mac内置Noto Sans SC及OFL，Codex的上游LICENSE/NOTICE随包保留。当前仅ad-hoc完整性签名，没有Developer ID或Apple公证。安装说明须保留真实状态与Apple官方首次打开步骤，不能宣称免来源确认或关闭系统保护。
-两端安装包均不得包含数据库、附件、备份、auth.json或个人路径/登录配置。GitHub构建产物保留7天；最终Windows加两种Mac共三个交付文件放F:\财务系统\安装包，摘要及证据单独归档到开发验收目录。
+两端安装包均不得包含数据库、附件、备份、auth.json或个人路径/登录配置。GitHub构建产物保留7天；最终 Windows 与两种 Mac 安装文件统一交付，各文件摘要及验收证据随清单存档。
 
 - 1.2.0双端实包验收新增：新建独立数据包、旧页面令牌拒绝、切换隔离、独立导入及重启记住选择；Mac两架构均执行scripts/check-distribution.py和完整后端模块测试。
 - Windows构建使用scripts/build-windows.ps1 -BuildWorkRoot F:\<未使用短英文目录>，测试顺序与Mac统一：恢复模块优先，其余模块独立进程；临时根预检，避免复用历史受保护测试目录。

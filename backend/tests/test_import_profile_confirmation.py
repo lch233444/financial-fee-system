@@ -34,6 +34,73 @@ def counts():
                 for model in (Client, SubAccount, BalanceSnapshot, AuditEvent)]
 
 
+def test_deferred_import_preserves_proof_then_completes_once(api):
+    import_id, payload = case(api)
+    profile = payload.pop("profile")
+    url = f"/api/statement-imports/{import_id}"
+    original = api.get(url + "/file").content
+    result = post(api, url + "/confirm", dict(payload, defer_profile=True))
+    assert result["created_draft"] and result["created_account"]
+    account_id = result["account_id"]
+    with SessionLocal() as db:
+        account = db.get(SubAccount, account_id)
+        assert account.status == account.client.status == "DRAFT"
+        assert not any([account.fee_plan_id, account.start_date, account.client.fc_id, account.client.management_start_date])
+        assert db.get(BalanceSnapshot, result["snapshot"]["id"]).statement_import_id == import_id
+        assert "defer_profile" not in db.get(StatementImport, import_id).reviewed_json
+    assert api.post(url + "/confirm", json=dict(payload, defer_profile=True)).status_code == 409
+    before = counts()
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        paths = [url + "/confirm-profile", f"/api/accounts/{account_id}/confirm-profile"]
+        answers = list(pool.map(lambda path: api.post(path, json=profile).status_code, paths))
+    assert sorted(answers) == [200, 409]
+    assert counts()[:3] == before[:3]
+    assert api.get(url + "/file").content == original
+    with SessionLocal() as db:
+        account = db.get(SubAccount, account_id)
+        assert account.status == account.client.status == "ACTIVE"
+        assert account.fee_plan_id == profile["fee_plan_id"]
+
+
+def test_defer_existing_draft_without_platform_and_reject_conflicts(api):
+    import_id, payload = case(api)
+    client = post(api, "/api/clients", {"name": payload["client_name"]})
+    fields = dict(client_id=client["id"], account_number=payload["account_number"], scheme_name=payload["scheme_name"])
+    account = post(api, "/api/accounts", fields)
+    assert api.post("/api/accounts", json=fields).status_code == 409
+    url = f"/api/statement-imports/{import_id}/confirm"
+    payload.update(defer_profile=True, account_id=account["id"], client_id=client["id"])
+    before = counts()
+    assert api.post(url, json=payload).status_code == 400
+    payload.pop("profile")
+    assert api.post(url, json=dict(payload, account_id=None)).status_code == 409
+    assert api.post(url, json=dict(payload, scheme_name="wrong")).status_code == 409
+    assert counts() == before
+    result = post(api, url, payload)
+    assert result["account_id"] == account["id"] and not result["created_account"]
+    assert counts()[:2] == before[:2]
+    with SessionLocal() as db:
+        saved = db.get(SubAccount, account["id"])
+        assert saved.status == "DRAFT" and saved.platform_id is None
+
+
+def test_manual_draft_completion_is_atomic(api):
+    tag = uuid4().hex
+    client = post(api, "/api/clients", {"name": tag})
+    account = post(api, "/api/accounts", {"client_id": client["id"], "account_number": tag})
+    platform = post(api, "/api/platforms", {"name": tag, "code": tag})
+    profile = dict(confirmation_profile(api), platform_id=platform["id"])
+    path = f"/api/accounts/{account['id']}/confirm-profile"
+    before = counts()
+    assert api.post(path, json=dict(profile, fee_plan_id=999999999)).status_code == 404
+    assert counts() == before
+    with SessionLocal() as db:
+        assert db.get(Client, client["id"]).status == "DRAFT"
+    post(api, path, profile)
+    assert api.post(path, json=profile).status_code == 409
+    assert counts()[:3] == before[:3]
+
+
 def legacy_case(api):
     import_id, payload = case(api)
     result = post(api, f"/api/statement-imports/{import_id}/confirm", payload)

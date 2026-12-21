@@ -583,6 +583,22 @@
   line-height: 1.5;
    }
 
+.profile-choice {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  padding: 14px;
+  background: #f4f8fb;
+  color: var(--navy);
+  cursor: pointer;
+}
+.profile-choice:has(input:checked) { border-color: var(--blue); background: #eaf4fa; }
+.profile-choice input { width: 18px; height: 18px; min-height: 0; flex-shrink: 0; margin: 2px 0 0; accent-color: var(--blue); }
+.profile-choice small { display: block; margin-top: 4px; color: var(--muted); font-size: 14px; }
+.client-account-table .master-actions-column .secondary { display: block; margin: 0 0 6px auto; }
+
 .conflict-acknowledgement {
   display: flex;
   gap: 9px;

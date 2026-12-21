@@ -404,6 +404,7 @@ class StatementConfirmRequest(BaseModel):
     account_id: int | None = None
     account_platform_id: int | None = None
     profile: StatementProfileConfirmation | None = None
+    defer_profile: StrictBool = False
     # Required only when a stored AI comparison contains a conflict,
     # uncertainty, failed validation, or uncorroborated value.
     ai_conflicts_reviewed: bool | None = None

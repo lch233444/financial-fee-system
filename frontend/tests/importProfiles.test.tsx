@@ -38,7 +38,24 @@ async function open() {
   fireEvent.click(await screen.findByRole("button", { name: /资料确认.png/ }));
 }
 
-test("新客户在一次确认中提交FC、收费计划及两种管理日期，缺资料不能入账", async () => {
+test("先存结余与原件时不要求中介人、收费计划和管理日期", async () => {
+  const { submitted, notify } = setup();
+  await open();
+  const toggle = screen.getByRole("checkbox", { name: /先保存结余与原件/ });
+  fireEvent.click(toggle);
+  expect(screen.queryByLabelText("客户中介人")).toBeNull();
+  expect(screen.queryByLabelText("账户收费计划")).toBeNull();
+  fireEvent.click(toggle);
+  expect(screen.getByLabelText("客户中介人")).toBeTruthy();
+  fireEvent.click(toggle);
+  fireEvent.click(screen.getByRole("button", { name: "确认保存结余与原件" }));
+  await waitFor(() => expect(notify).toHaveBeenCalledWith("历史结余与原件已保存，账户待补全，暂不参与结算"));
+  expect(submitted).toHaveLength(1);
+  expect(submitted[0].body).toMatchObject({ profile: null, defer_profile: true, account_number: "NEW-1",
+    scheme_name: "示例平台", total_balance: "1000.00", as_of_date: "2026-06-30" });
+});
+
+test("新客户选择直接启用时须提交FC、收费计划及两种管理日期", async () => {
   const { submitted } = setup();
   await open();
   const save = screen.getByRole("button", { name: "确认并生成历史结余" });

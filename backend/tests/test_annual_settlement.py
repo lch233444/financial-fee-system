@@ -53,6 +53,31 @@ def finalize(client, result):
     return result.json()
 
 
+def test_draft_with_manual_proofs_requires_activation_before_annual_calculation(annual):
+    client, _, _, data = annual
+    owner = client.post("/api/clients", json={"name": "Synthetic deferred annual"}).json()
+    account = client.post("/api/accounts", json={"client_id": owner["id"], "account_number": "001230"}).json()
+    assert account["status"] == owner["status"] == "DRAFT"
+    result, payload = calculate(client, {**data, "client": owner, "accounts": [account]}, opening_date="2025-12-31")
+    assert result.status_code == 409 and "Active Client" in result.json()["detail"]
+
+    def proofs():
+        records = client.get(f"/api/balance-snapshots?account_id={account['id']}").json()
+        assert len(records) == 2 and all(row["evidence_complete"] for row in records)
+        return [(r["id"], r["as_of_date"], r["total_balance"], r["evidence_count"]) for r in records]
+
+    before = proofs()
+    assert before[-1][1:] == ("2025-12-31", "1000.00", 1)
+    response = client.post(f"/api/accounts/{account['id']}/confirm-profile", json={
+        "fc_id": data["fc"]["id"], "management_start_date": "2026-01-01",
+        "platform_id": payload["platform_id"], "fee_plan_id": payload["fee_plan_id"], "start_date": "2026-01-01",
+    })
+    assert response.status_code == 200, response.text
+    assert proofs() == before
+    result = client.post("/api/settlements/calculate", json=payload)
+    assert result.status_code == 200 and result.json()["service_fee"] == "120.00"
+
+
 def test_annual_fee_hwm_carry_skip_year_and_quarter_rejection(annual):
     client, manager, settings, data = annual
     result, payload = calculate(client, data)

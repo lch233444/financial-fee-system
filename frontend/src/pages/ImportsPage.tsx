@@ -104,9 +104,19 @@ function valuesAgree(key: string, left: unknown, right: unknown) {
   return comparableValue(key, left) === comparableValue(key, right);
 }
 
+function localReviewValue(record: StatementImport | null, key: ReviewKey) {
+  const text = value(record, key);
+  if (key !== "client_name" || value(record, "document_type") !== "empf_account_page") return text;
+  const name = text.trim();
+  if (!/^[A-Za-z][A-Za-z.'’-]*(?:\s+[A-Za-z][A-Za-z.'’-]*)+$/.test(name)) return text;
+  const words = name.split(/\s+/);
+  const surname = words.pop();
+  return [surname, ...words].join(" ");
+}
+
 function initialReviewValues(record: StatementImport | null): Record<ReviewKey, string> {
   return {
-    client_name: value(record, "client_name"),
+    client_name: localReviewValue(record, "client_name"),
     account_number: value(record, "account_number"),
     scheme_name: value(record, "scheme_name"),
     trustee: value(record, "trustee"),
@@ -276,7 +286,7 @@ export default function ImportsPage({ notify, embedded = false, guided = false, 
   const [uploadItems, setUploadItems] = useState<UploadItem[]>([]);
   const [uploadPaused, setUploadPaused] = useState(false);
   const uploadBusy = useRef(false);
-  const carryAccount = useRef<{ clientId: string; accountId: string } | null>(null);
+  const carryAccount = useRef<{ clientId: string; accountId: string; clientName: string } | null>(null);
   const [recognizing, setRecognizing] = useState(false);
   const [reviewing, setReviewing] = useState(false);
   const [localError, setLocalError] = useState("");
@@ -287,6 +297,7 @@ export default function ImportsPage({ notify, embedded = false, guided = false, 
   const [deletingId, setDeletingId] = useState<number | null>(null);
   const deleteBusyRef = useRef(false);
   const confirmBusyRef = useRef(false);
+  const [deferProfile, setDeferProfile] = useState(false);
   const [selectedAccountId, setSelectedAccountId] = useState("");
   const [selectedClientId, setSelectedClientId] = useState("");
   const [reviewValues, setReviewValues] = useState<Record<ReviewKey, string>>(initialReviewValues(null));
@@ -310,11 +321,17 @@ export default function ImportsPage({ notify, embedded = false, guided = false, 
   const selectedClient = clients.data.find((item) => item.id === Number(selectedClientId));
   const confirmedClient = clients.data.find((item) => item.id === confirmedAccount?.client_id);
   const needsProfile = !selectedExistingAccount || selectedExistingAccount.status === "DRAFT" || selectedClient?.status === "DRAFT";
+  const saveDraft = needsProfile && deferProfile;
   const profileLoading = fcs.loading || plans.loading || platforms.loading;
   const profileError = fcs.error || plans.error || platforms.error;
   const normalizedName = (name: string) => name.trim().replace(/\s+/g, " ").toLowerCase();
-  const matchingClients = clients.data.filter((item) => normalizedName(item.name) === normalizedName(reviewValues.client_name));
-  const clientNameMismatch = Boolean(selectedClient && normalizedName(selectedClient.name) !== normalizedName(reviewValues.client_name));
+  const reviewName = normalizedName(reviewValues.client_name);
+  const originalName = normalizedName(value(selected, "client_name"));
+  const reviewingPrefill = reviewName !== originalName && reviewName === normalizedName(localReviewValue(selected, "client_name"));
+  const matchingClients = clients.data.filter((item) => normalizedName(item.name) === reviewName
+    || (reviewingPrefill && normalizedName(item.name) === originalName));
+  const clientNameMismatch = Boolean(selectedClient && normalizedName(selectedClient.name) !== reviewName);
+  const canUseSavedName = selectedClient && reviewingPrefill && normalizedName(selectedClient.name) === originalName;
   const clientOptions = useMemo(() => clients.data.filter((item) => item.status !== "CLOSED").map((item) => ({
     value: String(item.id), name: item.name, label: clientIdentityLabel(item, clients.data, accounts.data),
     searchText: [item.name, item.fc_name, item.contact, ...accounts.data.filter((account) => account.client_id === item.id).map(accountIdentityLabel)].filter(Boolean).join(" "),
@@ -350,10 +367,13 @@ export default function ImportsPage({ notify, embedded = false, guided = false, 
   }, [imports.data]);
 
   useEffect(() => {
-    setReviewValues(initialReviewValues(selected));
+    const account = carryAccount.current;
+    const values = initialReviewValues(selected);
+    if (account) values.client_name = account.clientName;
+    setReviewValues(values);
+    setDeferProfile(false);
     setConflictsAcknowledged(false);
     setSolDocumentTypeReviewed(false);
-    const account = carryAccount.current;
     carryAccount.current = null;
     setSelectedAccountId(account?.accountId || "");
     setSelectedClientId(account?.clientId || "");
@@ -429,11 +449,11 @@ export default function ImportsPage({ notify, embedded = false, guided = false, 
     const client = selectedClient || confirmedClient;
     const values = initialReviewValues(next);
     const sameIdentity = account && client
-      && normalizedName(values.client_name) === normalizedName(client.name)
+      && [values.client_name, value(next, "client_name")].some((name) => normalizedName(name) === normalizedName(client.name))
       && normalizedName(values.account_number) === normalizedName(account.account_number)
       && Boolean(values.scheme_name && [account.scheme_name, account.platform_name]
         .some((name) => name && normalizedName(name) === normalizedName(values.scheme_name)));
-    carryAccount.current = sameIdentity ? { accountId: String(account.id), clientId: String(client.id) } : null;
+    carryAccount.current = sameIdentity ? { accountId: String(account.id), clientId: String(client.id), clientName: client.name } : null;
     setLocalError("");
     setSelected(next);
   }
@@ -479,7 +499,7 @@ export default function ImportsPage({ notify, embedded = false, guided = false, 
   }
 
   function chooseValue(key: ReviewKey, source: "local" | "ai") {
-    updateReviewValue(key, source === "local" ? value(selected, key) : aiValue(selected, key));
+    updateReviewValue(key, source === "local" ? localReviewValue(selected, key) : aiValue(selected, key));
   }
 
   async function deleteImport(record: StatementImport) {
@@ -566,7 +586,7 @@ export default function ImportsPage({ notify, embedded = false, guided = false, 
       setLocalError("该客户已有同号码账户，请明确选择原账户。");
       return;
     }
-    if (needsProfile && (profileLoading || profileError)) {
+    if (needsProfile && !saveDraft && (profileLoading || profileError)) {
       setLocalError("中介人、投资平台或收费计划未完整加载，请重新载入后确认。");
       return;
     }
@@ -600,7 +620,8 @@ export default function ImportsPage({ notify, embedded = false, guided = false, 
         total_balance: reviewValues.total_balance,
         account_id: selectedExistingAccount?.id ?? null,
         account_platform_id: selectedExistingAccount?.platform_id ?? null,
-        profile: needsProfile ? statementProfile(form, selectedClient) : null,
+        profile: needsProfile && !saveDraft ? statementProfile(form, selectedClient) : null,
+        ...(saveDraft ? { defer_profile: true } : {}),
         ai_conflicts_reviewed: reviewIssueCount > 0 && conflictsAcknowledged,
         luna_document_type_reviewed: usesSolBalanceClassification && solDocumentTypeReviewed,
       });
@@ -609,7 +630,7 @@ export default function ImportsPage({ notify, embedded = false, guided = false, 
       const refreshed = await Promise.all([imports.reload(), clients.reload(), accounts.reload(), snapshots.reload()]);
       await onConfirmed?.();
       if (refreshed.some((data) => !data)) setLocalError("已确认入账，但清单刷新失败，请重新载入查看结果，勿重复提交。");
-      notify(needsProfile ? "客户与账户已确认，历史结余已入账" : "历史结余已正式入账");
+      notify(saveDraft ? "历史结余与原件已保存，账户待补全，暂不参与结算" : needsProfile ? "客户与账户已确认，历史结余已入账" : "历史结余已正式入账");
     } catch (err) {
       setLocalError(saved ? "已确认入账，但页面刷新失败，请重新载入查看结果，勿重复提交。" : err instanceof Error ? err.message : "确认入账失败");
     } finally {
@@ -726,7 +747,7 @@ export default function ImportsPage({ notify, embedded = false, guided = false, 
             <p className="confirmed-next-step">{!confirmedAccount || !confirmedSnapshot
               ? "正在加载已关联的账户与历史结余资料。"
               : confirmedAccount.status === "DRAFT"
-              ? "这是旧版导入后尚未完成的档案，请在下方一次确认资料；原结余和凭证不重复入账。"
+              ? "历史结余与原件已保存。账户待补全，暂不参与结算。可稍后在这里或账户详情补全资料，无需再次上传。"
               : "该历史结余已在“资金与余额”可查，可在账单计算时按实际期间选择。系统不会自动结算。"}</p>
             {selected.confirmed_snapshot_id ? <small className="confirmed-audit-reference">审计引用：历史结余 #{selected.confirmed_snapshot_id}</small> : null}
             {confirmedAccount?.status === "DRAFT" && confirmedClient ? <form className="form-grid" onSubmit={(event) => void confirmHistoricalProfile(event)}>
@@ -769,6 +790,7 @@ export default function ImportsPage({ notify, embedded = false, guided = false, 
                 : needsClientSelection ? <small role="alert">发现{matchingClients.length}个同名客户档案，请先选择已有客户，再为他新增子账户。若确为不同的人，请先在“客户与账户”建立独立档案。</small> : null}
             </Field>
             {clientNameMismatch ? <p className="client-name-mismatch" role="alert">复核姓名“{reviewValues.client_name || "未填写"}”与所选客户“{selectedClient?.name}”不一致。若确认是同一人，请手工修正下方客户姓名；客户选择已保留，修正后重新核对账户。</p> : null}
+            {canUseSavedName ? <button type="button" className="ghost" disabled={statementWriteBusy} onClick={() => updateReviewValue("client_name", selectedClient.name)}>使用档案姓名</button> : null}
             <Field group label="匹配已有子账户" hint="账户已经登记时选择原账户；属于已有客户的新账户，选择上方客户后保留此项为空。"><SearchableSelect label="匹配已有账户" name="account_id" value={selectedAccountId}
               disabled={!selectedClient || statementWriteBusy || accounts.loading || Boolean(accounts.error)}
               onChange={setSelectedAccountId}
@@ -776,19 +798,30 @@ export default function ImportsPage({ notify, embedded = false, guided = false, 
               options={accounts.data.filter((item) => selectedClient && item.client_id === selectedClient.id).map((item) => ({ value: String(item.id), label: accountIdentityLabel(item) }))} /></Field>
             <Field label="客户姓名" hint={confidence(selected, "client_name")}><input name="client_name" required value={reviewValues.client_name} onChange={(event) => updateReviewValue("client_name", event.target.value)} /></Field>
             <Field label="账户号码" hint={confidence(selected, "account_number")}><input name="account_number" required value={reviewValues.account_number} onChange={(event) => updateReviewValue("account_number", event.target.value)} /></Field>
-            <Field label="平台计划名称"><input name="scheme_name" value={reviewValues.scheme_name} onChange={(event) => updateReviewValue("scheme_name", event.target.value)} /></Field>
+            <Field label="平台计划名称"><input name="scheme_name" required={saveDraft && !selectedExistingAccount} value={reviewValues.scheme_name} onChange={(event) => updateReviewValue("scheme_name", event.target.value)} /></Field>
             <Field label="受托机构（强积金计划受托机构）" hint="不是中介人，不参与账单编号"><input name="trustee" value={reviewValues.trustee} onChange={(event) => setReviewValues((current) => ({ ...current, trustee: event.target.value }))} /></Field>
             <Field label="结余日期" hint={confidence(selected, "as_of_date")}><ChineseDateInput aria-label="结余日期" name="as_of_date" required value={reviewValues.as_of_date} onValueChange={(date) => setReviewValues((current) => ({ ...current, as_of_date: date }))} /></Field>
             <Field label="总余额（港币）" hint={confidence(selected, "total_balance")}><input name="total_balance" type="number" min="0" step="0.01" required value={reviewValues.total_balance} onChange={(event) => setReviewValues((current) => ({ ...current, total_balance: event.target.value }))} /></Field>
             {needsAccountSelection ? <p className="form-wide" role="alert">该客户已有同号码账户，请在“匹配已有账户”中选择原账户。</p> : null}
-            {needsProfile && !needsClientSelection && !needsAccountSelection ? <StatementProfileFields
+            {needsProfile && !needsClientSelection && !needsAccountSelection ? <>
+              <label className="profile-choice form-wide">
+                <input type="checkbox" checked={deferProfile} disabled={statementWriteBusy}
+                  onChange={(event) => setDeferProfile(event.target.checked)} />
+                <span><strong>先保存结余与原件，稍后补全资料</strong>
+                  <small>可暂不填中介人、收费计划和管理日期。待补全账户不参与结算。</small></span>
+              </label>
+              {saveDraft ? <p className="form-wide">{selectedExistingAccount
+                ? "结余将记入已选账户，现有档案资料保持不变。"
+                : "请核对平台计划名称。系统会按该名称匹配或建立投资平台，并将新账户保存为待补全。"}</p> :
+              <StatementProfileFields
               key={`${selected.id}:${selectedClientId}:${selectedAccountId}:${reviewValues.client_name}:${reviewValues.account_number}:${reviewValues.scheme_name}`}
               client={selectedClient} account={selectedExistingAccount} scheme={reviewValues.scheme_name}
               fcs={fcs.data} plans={plans.data} platforms={platforms.data}
-              disabled={statementWriteBusy || profileLoading || Boolean(profileError)} /> : null}
+              disabled={statementWriteBusy || profileLoading || Boolean(profileError)} />}
+            </> : null}
             <div className="readonly-grid"><span><small>累计净供款（仅参考）</small><b>{value(selected, "lifetime_net_contributions") || "未识别"}</b></span><span><small>累计投资盈亏（仅参考）</small><b>{value(selected, "lifetime_gain_loss") || "未识别"}</b></span></div>
             {reviewIssueCount > 0 ? <label className="conflict-acknowledgement"><input type="checkbox" checked={conflictsAcknowledged} onChange={(event) => setConflictsAcknowledged(event.target.checked)} /><span><strong>我已人工核对完整清单中的{reviewIssueCount}项差异与校验问题</strong><small>包含账户资料、单边识别、关键字段不确定或缺失及余额校验。</small></span></label> : null}
-            <button className="primary" type="submit" disabled={statementWriteBusy || clients.loading || accounts.loading || Boolean(clients.error || accounts.error) || needsClientSelection || clientNameMismatch || needsAccountSelection || (needsProfile && (profileLoading || Boolean(profileError))) || (usesSolBalanceClassification && !solDocumentTypeReviewed)}>{reviewing ? "处理中..." : reviewIssueCount ? "人工复核完成并生成历史结余" : "确认并生成历史结余"}</button>
+            <button className="primary" type="submit" disabled={statementWriteBusy || clients.loading || accounts.loading || Boolean(clients.error || accounts.error) || needsClientSelection || clientNameMismatch || needsAccountSelection || (needsProfile && !saveDraft && (profileLoading || Boolean(profileError))) || (usesSolBalanceClassification && !solDocumentTypeReviewed)}>{reviewing ? "处理中..." : saveDraft ? "确认保存结余与原件" : reviewIssueCount ? "人工复核完成并生成历史结余" : "确认并生成历史结余"}</button>
           </form> : <EmptyState title="等待选择" detail="从导入记录选择文件后，在此核对识别字段。" />}
         </Panel>
       </div>

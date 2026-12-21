@@ -42,6 +42,21 @@ test("结算凭证先弹窗展示，下载单独提供，关闭释放预览并�
   expect(document.activeElement).toBe(button);
 });
 
+test("待补全档案没有中介人、平台、计划和管理日期也能查看历史结余及原图", async () => {
+  const fetcher = await setup(undefined, {
+    "/api/clients": [{ id: 1, name: "合成客户", status: "DRAFT", fc_id: null }],
+    "/api/accounts": [{ id: 1, client_id: 1, client_name: "合成客户", status: "DRAFT", account_number: "001230",
+      start_date: null, platform_id: null, fee_plan_id: null }],
+  });
+  fireEvent.click(screen.getByRole("tab", { name: "历史结余" }));
+  const table = await screen.findByRole("region", { name: "历史结余表" });
+  expect(table.textContent).toContain("001230");
+  fireEvent.click(within(table).getByRole("button", { name: "查看原始凭证" }));
+  const dialog = screen.getByRole("dialog", { name: "原始凭证" });
+  expect(await within(dialog).findByAltText("原始凭证")).toBeTruthy();
+  expect(fetcher).toHaveBeenCalledWith("/api/statement-imports/7/file", expect.anything());
+});
+
 test("历史结余显示查看原始凭证，弹窗预览PDF不提供下载入口，Escape关闭", async () => {
   const fetcher = await setup(async () => new Response("%PDF-synthetic", { headers: { "Content-Type": "application/pdf" } }));
   fireEvent.click(screen.getByRole("tab", { name: "历史结余" }));

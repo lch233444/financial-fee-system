@@ -792,6 +792,10 @@ def create_account(payload: AccountCreate, db: Session = Depends(get_db)) -> dic
         raise HTTPException(status_code=400, detail="Client必须先补全并设为Active")
     if payload.start_date and payload.end_date and payload.end_date < payload.start_date:
         raise HTTPException(status_code=400, detail="账户结束日期不能早于开始日期")
+    if payload.platform_id is None and db.scalar(select(SubAccount.id).where(
+        SubAccount.account_number == payload.account_number,
+    )):
+        raise HTTPException(409, "已有相同账户号码，请先核对原账户及投资平台")
     item = SubAccount(
         id=_next_entity_id(db, SubAccount),
         **payload.model_dump(),

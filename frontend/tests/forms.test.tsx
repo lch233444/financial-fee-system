@@ -106,6 +106,28 @@ describe("保存成功后立即更新页面", () => {
     expect(db.requests).toEqual([path]);
   });
 
+  test("手动先存客户与账户，未填写的收费和日期字段保持为空", async () => {
+    const db = mockDatabase();
+    db.pending.resolve();
+    render(<ClientsPage notify={vi.fn()} />);
+    fireEvent.click(screen.getByRole("button", { name: "新增客户", exact: true }));
+    fireEvent.click(screen.getByRole("tab", { name: /手动导入/ }));
+    const saveClient = screen.getByRole("button", { name: "保存客户" });
+    fill(saveClient.closest("form")!, { name: "草稿客户" });
+    fireEvent.click(saveClient);
+    const chooser = await screen.findByRole("combobox", { name: "新增账户客户" });
+    await waitFor(() => expect((chooser as HTMLInputElement).disabled).toBe(false));
+    fireEvent.focus(chooser);
+    fireEvent.click(await screen.findByRole("option", { name: /草稿客户/ }));
+    const saveAccount = screen.getByRole("button", { name: "保存子账户" });
+    fill(saveAccount.closest("form")!, { account_number: "001230" });
+    fireEvent.click(saveAccount);
+    await waitFor(() => expect(db.records["/api/accounts"]).toHaveLength(1));
+    expect(db.records["/api/clients"][1]).toMatchObject({ status: "DRAFT", fc_id: null, management_start_date: null });
+    expect(db.records["/api/accounts"][0]).toMatchObject({ client_id: 2, status: "DRAFT", platform_id: null,
+      account_number: "001230", fee_plan_id: null, start_date: null });
+  });
+
   test("保存中的同一表单不重复发送请求", async () => {
     const db = mockDatabase();
     render(<SetupPage notify={vi.fn()} />);

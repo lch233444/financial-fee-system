@@ -55,6 +55,7 @@ from .ai_assistant import raise_ai_http_error, require_financial_system_request
 
 
 router = APIRouter(prefix="/api/statement-imports", tags=["statement-imports"])
+profile_router = APIRouter(prefix="/api/accounts", tags=["master-data"])
 MAX_UPLOAD_BYTES = 25 * 1024 * 1024
 _STATEMENT_RECOGNITION_LOCK = threading.Lock()
 _UPLOAD_PENDING_FORMAT = "financial-fee-system-statement-upload-pending-v1"
@@ -1247,7 +1248,7 @@ def _platform_for_statement(db: Session, scheme_name: str | None, trustee: str |
 
 
 def _confirm_profiles(
-    db: Session, item: StatementImport, account: SubAccount,
+    db: Session, item: StatementImport | None, account: SubAccount,
     profile: StatementProfileConfirmation | None,
 ) -> None:
     client = account.client
@@ -1298,10 +1299,32 @@ def _confirm_profiles(
     account.end_date = profile.end_date
     account.remark = profile.account_remark
     account.status = "ACTIVE"
-    db.add(AuditEvent(action="STATEMENT_PROFILES_CONFIRMED", entity_type="STATEMENT_IMPORT",
-                      entity_id=item.id, details_json={"client_id": client.id,
+    db.add(AuditEvent(action="STATEMENT_PROFILES_CONFIRMED" if item else "ACCOUNT_PROFILE_CONFIRMED",
+                      entity_type="STATEMENT_IMPORT" if item else "SUB_ACCOUNT",
+                      entity_id=item.id if item else account.id, details_json={"client_id": client.id,
                       "account_id": account.id, "before": before,
                       "confirmed": profile.model_dump(mode="json")}))
+
+
+@profile_router.post("/{account_id}/confirm-profile")
+def confirm_account_profile(
+    account_id: int, payload: StatementProfileConfirmation, db: Session = Depends(get_db),
+) -> dict:
+    """Complete a draft once, including drafts made without a statement."""
+    with _STATEMENT_RECOGNITION_LOCK:
+        _begin_immediate(db)
+        account = db.get(SubAccount, account_id)
+        if not account:
+            raise HTTPException(404, "子账户不存在")
+        for item in db.scalars(select(StatementImport).where(StatementImport.confirmed_account_id == account.id)):
+            snapshot = db.get(BalanceSnapshot, item.confirmed_snapshot_id) if item.confirmed_snapshot_id else None
+            if (item.status != "CONFIRMED" or snapshot is None or snapshot.account_id != account.id
+                    or snapshot.statement_import_id != item.id):
+                raise HTTPException(409, "导入来源关联不完整，请核对原记录")
+            _checked_statement_source(db, item=item, require_integrity=True, operation="确认档案")
+        _confirm_profiles(db, None, account, payload)
+        db.commit()
+        return {"account_id": account.id, "client_id": account.client_id}
 
 
 @router.post("/{import_id}/confirm-profile")
@@ -1389,6 +1412,8 @@ def _confirm_statement_locked(
             detail="Sol识别存在冲突、不确定或校验异常；财务必须勾选已逐项人工核对后才能入账",
         )
 
+    if payload.defer_profile and payload.profile is not None:
+        raise HTTPException(400, "暂缓补全时不能同时提交启用资料")
     requested_client = db.get(Client, payload.client_id) if payload.client_id is not None else None
     if payload.client_id is not None:
         if requested_client is None:
@@ -1402,7 +1427,7 @@ def _confirm_statement_locked(
         if not account:
             raise HTTPException(status_code=404, detail="指定的Sub Account不存在")
         if payload.account_platform_id is None and (
-            account.platform_id is not None or account.status != "DRAFT" or payload.profile is None
+            account.platform_id is not None or account.status != "DRAFT" or (payload.profile is None and not payload.defer_profile)
         ):
             raise HTTPException(status_code=400, detail="明确选择已有Sub Account时必须同时确认Platform")
         if account.platform_id != payload.account_platform_id:
@@ -1453,6 +1478,8 @@ def _confirm_statement_locked(
                     status_code=409,
                     detail="已有同名客户，请在客户归属中选择已有客户，再新增他的子账户；若确为不同的人，请先建立独立客户档案后明确选择",
                 )
+        if payload.defer_profile and not (payload.scheme_name or "").strip():
+            raise HTTPException(400, "请先核实并填写平台计划名称，再建立待补全账户")
         platform = (db.get(Platform, payload.profile.platform_id)
                     if payload.profile and payload.profile.platform_id
                     else _platform_for_statement(db, payload.scheme_name, payload.trustee))
@@ -1496,7 +1523,15 @@ def _confirm_statement_locked(
     ):
         raise HTTPException(status_code=409, detail="账单Scheme与选定Sub Account不一致")
 
-    _confirm_profiles(db, item, account, payload.profile)
+    if payload.defer_profile:
+        if account.status != "DRAFT" or account.client.status == "CLOSED":
+            raise HTTPException(409, "账户状态已变化，请刷新后核对")
+        if not created_draft and (payload.account_id != account.id or payload.client_id != account.client_id):
+            raise HTTPException(409, "请明确选择已有客户及待补全账户")
+        if db.scalar(select(SettlementAccountLine.id).where(SettlementAccountLine.account_id == account.id)):
+            raise HTTPException(409, "该账户已有结算引用，不能暂缓补全")
+    else:
+        _confirm_profiles(db, item, account, payload.profile)
 
     snapshot = BalanceSnapshot(
         id=_next_entity_id(db, BalanceSnapshot),
@@ -1527,6 +1562,7 @@ def _confirm_statement_locked(
                 "ai_conflicts_reviewed",
                 "luna_document_type_reviewed",
                 "profile",
+                "defer_profile",
             },
         ),
         "document_type": "empf_account_page",
@@ -1562,6 +1598,7 @@ def _confirm_statement_locked(
                 "client_id": account.client_id,
                 "created_client": created_client,
                 "created_account": created_draft,
+                "profile_deferred": payload.defer_profile,
                 "snapshot_id": snapshot.id,
                 "changes": changes,
                 "ai_status": item.ai_status,
@@ -1580,7 +1617,7 @@ def _confirm_statement_locked(
         "client_id": account.client_id,
         "created_client": created_client,
         "created_account": created_draft,
-        "created_draft": False,
+        "created_draft": created_draft and payload.defer_profile,
         "snapshot": {
             "id": snapshot.id,
             "as_of_date": snapshot.as_of_date.isoformat(),

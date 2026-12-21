@@ -1,8 +1,8 @@
-金融计划收费计算系统 MVP 1.3.2 Windows运行版构建清单
-文档修订：2026-12-09。平台、构建源码及验收入口见项目说明书第12.47节。
+金融计划收费计算系统 MVP 1.3.3 Windows运行版构建清单
+文档修订：2026-12-21。平台、构建源码及验收入口见项目说明书第12.48节。
 
 一、当前构建契约
-- 应用及Windows ProductVersion：1.3.2；FileVersion：1.3.2.0。
+- 应用及Windows ProductVersion：1.3.3；FileVersion：1.3.3.0。
 - 数据库目标修订：b31f7094c806；70个Trigger；适用于季度和自然年度包。
 - Windows 64位安装向导、Mac Apple芯片arm64及Mac Intel x86_64 DMG分别生成和验收。每个文件的SHA-256、Windows运行EXE摘要、源码提交和验收结果见随批交付清单。
 - 1.3.1历史产物使用e027a0ee1300、68个Trigger，已归档；证据索引在项目说明书第12.41节。

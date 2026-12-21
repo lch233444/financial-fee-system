@@ -4,7 +4,7 @@ import { searchClientOptions, type ClientSearchOption } from "../src/clientSimil
 import ImportsPage from "../src/pages/ImportsPage";
 import { completeProfile, profileRecords } from "./importProfileFixtures";
 
-const base = { document_type: "empf_account_page", client_name: "CHAN TAI MAM", account_number: "NEW-001", scheme_name: "示例平台", trustee: "测试受托人", currency: "HKD", as_of_date: "2026-06-30", total_balance: "1000.00" };
+const base = { document_type: "empf_account_page", client_name: "TAI MAM CHAN", account_number: "NEW-001", scheme_name: "示例平台", trustee: "测试受托人", currency: "HKD", as_of_date: "2026-06-30", total_balance: "1000.00" };
 type Fixture = { id: number; original_name: string; extracted: Record<string, unknown>; ai_recognition?: Record<string, unknown> };
 function setup(records: Fixture[], clients: Record<string, unknown>[] = [], accounts: Record<string, unknown>[] = []) {
   const submitted: Record<string, unknown>[] = [];
@@ -115,8 +115,32 @@ test("识别完全一致时无对比清单，人工复核字段保留且不会�
   fireEvent.click(await screen.findByRole("button", { name: /一致清单.png/ }));
   expect(screen.queryByRole("region", { name: "待核对异常" })).toBeNull();
   expect(screen.getByText(/未发现待核对异常，一致字段已隐藏/)).toBeTruthy();
-  expect((screen.getByLabelText(/^客户姓名/) as HTMLInputElement).value).toBe(base.client_name);
+  expect((screen.getByLabelText(/^客户姓名/) as HTMLInputElement).value).toBe("CHAN TAI MAM");
   expect((screen.getByLabelText(/^总余额/) as HTMLInputElement).value).toBe("1000.00");
   expect(screen.queryByRole("button", { name: "采用智能辅助" })).toBeNull();
+  expect(submitted).toHaveLength(0);
+});
+
+test("eMPF英文姓名先把姓移到开头，已存原顺序的档案需明确选择和采用", async () => {
+  const oldName = "Ka Lam Sophie Ho";
+  const newName = "Ho Ka Lam Sophie";
+  const record = { ...base, client_name: oldName };
+  const submitted = setup([{ id: 1, original_name: "姓氏顺序.png", extracted: record,
+    ai_recognition: { status: "CONFLICT", values: { ...record, client_name: "Ka Lam Sofia Ho" } } }],
+  [{ id: 10, name: oldName, status: "ACTIVE" }]);
+  fireEvent.click(await screen.findByRole("button", { name: /姓氏顺序.png/ }));
+  const name = screen.getByLabelText(/^客户姓名/) as HTMLInputElement;
+  expect(name.value).toBe(newName);
+  expect(screen.getByText(/发现1个同名客户档案/)).toBeTruthy();
+  expect(screen.getByText(oldName)).toBeTruthy();
+  fireEvent.click(screen.getByRole("button", { name: "采用智能辅助" }));
+  expect(name.value).toBe("Ka Lam Sofia Ho");
+  fireEvent.click(screen.getByRole("button", { name: "采用本地" }));
+  expect(name.value).toBe(newName);
+  fireEvent.focus(screen.getByRole("combobox", { name: "选择已有客户" }));
+  fireEvent.click(screen.getByRole("option", { name: oldName, exact: true }));
+  expect(name.value).toBe(newName);
+  fireEvent.click(screen.getByRole("button", { name: "使用档案姓名" }));
+  expect(name.value).toBe(oldName);
   expect(submitted).toHaveLength(0);
 });

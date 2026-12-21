@@ -1,5 +1,6 @@
 import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { expect, test, vi } from "vitest";
+import { completeProfile } from "./importProfileFixtures";
 import ClientsPage from "../src/pages/ClientsPage";
 import { accountManagedInPeriod, periodDateRange } from "../src/periodFilters";
 import type { Account } from "../src/types";
@@ -14,10 +15,10 @@ function setup(initialQuarter = "2") {
     { id: 4, client_id: 3, status: "ACTIVE", start_date: "2026-07-01", end_date: null, fee_plan_id: 1, fee_plan_name: "基础计划" },
     { id: 5, client_id: 4, status: "CLOSED", start_date: "2026-01-01", end_date: null },
     { id: 6, client_id: 5, status: "ACTIVE", start_date: null, end_date: null },
-    { id: 7, client_id: 6, status: "DRAFT", start_date: "2026-01-01", end_date: null },
+    { id: 7, client_id: 6, account_number: "DRAFT-7", status: "DRAFT", start_date: "2026-01-01", end_date: null },
   ];
   const clients = ["客户甲", "客户乙", "未来客户", "结束缺日期", "开始缺日期", "待补全客户", "无账户客户"].map((name, index) => ({ id: index + 1, name, fc_id: index === 1 ? 2 : 1, fc_name: index === 1 ? "顾问乙" : "顾问甲", management_start_date: "2020-01-01", status: index === 5 ? "DRAFT" : index === 1 ? "CLOSED" : "ACTIVE" }));
-  const records: Record<string, unknown> = { "/api/accounts": accounts, "/api/clients": clients, "/api/fcs": [{ id: 1, name: "顾问甲" }, { id: 2, name: "顾问乙" }], "/api/fee-plans": [{ id: 1, name: "基础计划" }, { id: 2, name: "特殊计划" }] };
+  const records: Record<string, unknown> = { "/api/platforms": [{id: 1, name: "平台甲"}], "/api/accounts": accounts, "/api/clients": clients, "/api/fcs": [{ id: 1, name: "顾问甲" }, { id: 2, name: "顾问乙" }], "/api/fee-plans": [{ id: 1, name: "基础计划" }, { id: 2, name: "特殊计划" }] };
   const fetcher = vi.fn(async (path: string, options?: RequestInit) => {
     if (path === "/api/clients/1" && options?.method === "PATCH") {
       clients[0].name = JSON.parse(String(options.body)).name;
@@ -134,6 +135,23 @@ test("管理区间含边界日且全年范围覆盖闰年，不把当前状态�
   expect(accountManagedInPeriod({ ...account, status: "DRAFT" }, "2026", "2")).toBe(false);
 });
 
+
+test("在全部档案中补全草稿账户，单次提交启用资料，不重复创建结余", async () => {
+  const { fetcher, notify } = setup();
+  await screen.findByText("客户甲");
+  fireEvent.change(screen.getByLabelText("查询范围"), { target: { value: "all" } });
+  const card = screen.getByText("待补全客户").closest("article")!;
+  fireEvent.click(within(card).getByRole("button", { name: "查看账户" }));
+  fireEvent.click(screen.getByRole("button", { name: "补全资料" }));
+  expect(screen.getByRole("region", { name: "补全资料 · DRAFT-7" })).toBeTruthy();
+  completeProfile();
+  fireEvent.click(screen.getByRole("button", { name: "确认补全并启用" }));
+  await waitFor(() => expect(notify).toHaveBeenCalledWith("资料已补全，账户已启用，历史结余和凭证保持不变"));
+  const writes = fetcher.mock.calls.filter(([, init]) => init?.method === "POST");
+  expect(writes).toHaveLength(1);
+  expect(writes[0][0]).toBe("/api/accounts/7/confirm-profile");
+  expect(JSON.parse(String(writes[0][1]?.body))).toMatchObject({ fc_id: 1, platform_id: 1, fee_plan_id: 1 });
+});
 
 test("全部档案统一显示非期间档案及空客户，筛选、账户隐藏和删除保留", async () => {
   const { fetcher } = setup();

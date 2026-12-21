@@ -146,6 +146,7 @@ async def require_financial_write_marker(request: Request, call_next):
 
 app.include_router(master.router)
 app.include_router(statements.router)
+app.include_router(statements.profile_router)
 app.include_router(settlements.router)
 app.include_router(invoices.router)
 app.include_router(invoices.correction_router)

@@ -4,7 +4,7 @@ import { completeProfile, profileRecords } from "./importProfileFixtures";
 import ImportsPage from "../src/pages/ImportsPage";
 
 function setup({ success = false, clientsFail = false, noAccounts = false, aiAssistantEnabled = true } = {}) {
-  const extracted = { document_type: "empf_account_page", client_name: "SYNTHETIC CLIENT",
+  const extracted = { document_type: "empf_account_page", client_name: "CLIENT SYNTHETIC",
     account_number: "NEW-ACCOUNT", scheme_name: "SYNTHETIC SCHEME", as_of_date: "2026-06-30",
     total_balance: "1000.00", holdings: [] };
   const records = [1, 2].map((id) => ({ id, original_name: `客户归属测试${id}.png`, mime_type: "image/png",

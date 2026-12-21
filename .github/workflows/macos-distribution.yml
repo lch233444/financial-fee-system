@@ -45,7 +45,24 @@ jobs:
         with:
           node-version: "22"
       - run: python -m pip install -r backend/requirements-macos-build.txt
-      - run: brew install tesseract
+      - if: matrix.arch == 'arm64'
+        run: brew install tesseract
+      - name: Install the Intel Tesseract 5.5.3 bottle
+        if: matrix.arch == 'x86_64'
+        env:
+          HOMEBREW_NO_INSTALL_FROM_API: "1"
+          HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK: "1"
+          HOMEBREW_NO_INSTALL_CLEANUP: "1"
+        run: |
+          # Current Homebrew formulae no longer publish Intel bottles.
+          core="$(brew --repository)/Library/Taps/homebrew/homebrew-core"
+          revision=d8afdc1bc075e9532d3b2330df383cbd412e8fc8
+          git init -q "$core"
+          git -C "$core" fetch --depth=1 https://github.com/Homebrew/homebrew-core.git "$revision"
+          git -C "$core" checkout --detach FETCH_HEAD
+          test "$(git -C "$core" rev-parse HEAD)" = "$revision"
+          brew install --force-bottle tesseract
+          tesseract --version | grep -F 'tesseract 5.5.3'
       - run: python scripts/prepare-macos-assets.py
       - run: npm install --global pnpm@10
       - run: pnpm --dir frontend install --frozen-lockfile

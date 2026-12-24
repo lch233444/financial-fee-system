@@ -58,6 +58,7 @@ def test_closing_guard_migration_preserves_even_historical_noncurrent_finalized_
     command.upgrade(config, "head")
     after = _business_rows(settings.database_path)
     project_removed_meeting_fields(before, after)
+    assert after.pop("settlement_transfers") == []
     assert after == before
     _validate_sqlite_database(settings.database_path)
     with sqlite3.connect(settings.database_path) as connection:

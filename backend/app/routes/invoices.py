@@ -1,13 +1,14 @@
 from __future__ import annotations
 
 from ..services.settlement_cycle import require_period
+from ..services.invoice_coverage import invoice_coverage, review_coverage
 
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from threading import Lock
 from uuid import uuid4
 
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException, Query, Response
 from fastapi.responses import FileResponse
 from sqlalchemy import or_, select
 from sqlalchemy.exc import IntegrityError, OperationalError
@@ -278,6 +279,13 @@ def list_invoices(db: Session = Depends(get_db)) -> list[dict]:
     return [invoice_dict(item) for item in items]
 
 
+@router.get("/coverage")
+def get_coverage(response: Response, client_id: int = Query(gt=0), year: int = Query(ge=2000, le=2200),
+                 quarter: int = Query(ge=0, le=4), db: Session = Depends(get_db)) -> dict:
+    response.headers["Cache-Control"] = "no-store"
+    return invoice_coverage(db, client_id, year, quarter)
+
+
 @router.get("/{invoice_id}")
 def get_invoice(invoice_id: int, db: Session = Depends(get_db)) -> dict:
     return invoice_dict(_reload_invoice(db, invoice_id))
@@ -316,6 +324,7 @@ def create_invoice_draft(payload: InvoiceDraftCreate, db: Session = Depends(get_
     ).unique().all()
     if not settlements:
         raise HTTPException(status_code=404, detail="该客户和结算期间没有Finalized Settlement")
+    coverage = review_coverage(db, payload, payload)
     correction = _validate_open_correction_sources(
         db,
         client_id=payload.client_id,
@@ -419,7 +428,10 @@ def create_invoice_draft(payload: InvoiceDraftCreate, db: Session = Depends(get_
                         source_account_line_id=settlement_line.id,
                         platform_id=settlement.platform_id,
                         platform_name_snapshot=settlement.platform.name,
-                        account_number_snapshot=settlement_line.account.account_number,
+                        account_number_snapshot=(
+                            (f"{settlement_line.transfer.source_number} -> " if settlement_line.transfer else "")
+                            + settlement_line.account.account_number
+                        ),
                         start_date=settlement_line.start_date,
                         closing_date=settlement_line.closing_date,
                         service_fee_cents=line_fee_cents,
@@ -458,13 +470,15 @@ def create_invoice_draft(payload: InvoiceDraftCreate, db: Session = Depends(get_
     if invoice_total_cents < 0:
         raise HTTPException(status_code=400, detail="账单服务费合计不能为负数")
     item.amount_cents = invoice_total_cents
+    db.add(AuditEvent(action="INVOICE_DRAFT_COVERAGE", entity_type="INVOICE", entity_id=item.id,
+                      details_json=coverage))
     try:
         db.commit()
     except IntegrityError as exc:
         db.rollback()
         raise HTTPException(status_code=409, detail="该Invoice分组或Settlement已被并发请求占用") from exc
     db.expire_all()
-    return invoice_dict(_reload_invoice(db, item.id))
+    return {**invoice_dict(_reload_invoice(db, item.id)), "coverage_review": coverage}
 
 
 def _next_number(db: Session, invoice: Invoice, issue_date: date) -> str:
@@ -615,10 +629,12 @@ def issue_invoice(
     # Reserve the sequence and persist the recovery record in a short serialized
     # transaction. PDF rendering never holds the SQLite writer lock.
     with _invoice_issue_lock:
+        _begin_immediate(db)
         item = _reload_invoice(db, invoice_id)
         if item.lifecycle_status != "DRAFT":
             raise HTTPException(status_code=409, detail="只有Draft Invoice可以Issued")
         _validate_issue_sources(db, item)
+        coverage = review_coverage(db, item, payload)
         issue_date = payload.issue_date or date.today()
         due_date = payload.due_date or (issue_date + timedelta(days=item.receiving_company.payment_terms_days))
         if due_date < issue_date:
@@ -642,7 +658,7 @@ def issue_invoice(
                     action="INVOICE_ISSUE_RESERVED",
                     entity_type="INVOICE",
                     entity_id=item.id,
-                    details_json={"invoice_number": item.invoice_number, "attempt_id": attempt.id},
+                    details_json={"invoice_number": item.invoice_number, "attempt_id": attempt.id, "coverage": coverage},
                 )
             )
             db.commit()
@@ -710,6 +726,8 @@ def issue_invoice(
 
     try:
         with _invoice_issue_lock:
+            _begin_immediate(db)
+            db.expire_all()
             item = _reload_invoice(db, invoice_id)
             if item.lifecycle_status != "ISSUING":
                 for path in promoted_paths:
@@ -717,6 +735,8 @@ def issue_invoice(
                 raise HTTPException(status_code=409, detail="Invoice签发状态已变化，请刷新后重试")
             try:
                 _validate_issue_sources(db, item)
+                if review_coverage(db, item, payload)["revision"] != coverage["revision"]:
+                    raise HTTPException(409, "生成账单期间开票范围已变化，请重新核对")
             except HTTPException:
                 for path in promoted_paths:
                     path.unlink(missing_ok=True)
@@ -802,7 +822,7 @@ def issue_invoice(
         with _invoice_issue_lock:
             _active_issue_ids.discard(invoice_id)
     db.expire_all()
-    return invoice_dict(_reload_invoice(db, invoice_id))
+    return {**invoice_dict(_reload_invoice(db, invoice_id)), "coverage_review": coverage}
 
 
 @router.post("/{invoice_id}/recover-issuing")
@@ -814,6 +834,7 @@ def recover_issuing_invoice(
     with _invoice_issue_lock:
         if invoice_id in _active_issue_ids:
             raise HTTPException(status_code=409, detail="Invoice PDF仍在当前进程签发中，请等待完成")
+        _begin_immediate(db)
         item = _reload_invoice(db, invoice_id)
         if item.lifecycle_status != "ISSUING":
             raise HTTPException(status_code=409, detail="只有遗留ISSUING Invoice需要恢复")
@@ -828,6 +849,14 @@ def recover_issuing_invoice(
                 raise HTTPException(status_code=409, detail=str(exc)) from exc
             _validate_issue_sources(db, item)
             attempt = _ensure_recovery_attempt(db, item)
+            reserved = db.scalar(select(AuditEvent).where(
+                AuditEvent.action == "INVOICE_ISSUE_RESERVED", AuditEvent.entity_type == "INVOICE",
+                AuditEvent.entity_id == item.id).order_by(AuditEvent.id.desc()).limit(1))
+            details = (reserved.details_json or {}) if reserved else {}
+            if details.get("attempt_id") == attempt.id and details.get("coverage"):
+                current = invoice_coverage(db, item.client_id, item.year, item.quarter)
+                if details["coverage"]["revision"] != current["revision"]:
+                    raise HTTPException(409, "预留编号后开票范围已变化，请退回草稿并重新核对")
             for language, output_path in final_paths.items():
                 db.add(
                     ExportRecord(

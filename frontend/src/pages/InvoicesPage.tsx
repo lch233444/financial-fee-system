@@ -12,7 +12,7 @@ import { FormEvent, useEffect, useMemo, useRef, useState } from "react";
 import { Ban, CheckCircle2, FileDown, FilePlus2, ReceiptText, RotateCcw } from "lucide-react";
 import { api, download, patchJson, postJson } from "../api";
 import { EmptyState, ErrorBanner, Field, Loading, Money, PageHeader, Panel, StatusBadge, Pagination, WorkflowSection, WorkflowStep } from "../components";
-import { accountOverlapsQuarter } from "../settlementWorkspace";
+import { useCoverage, confirmCoverage, reviewReplacement } from "../InvoiceCoverage";
 import { todayIso, useApiList, usePagination } from "../hooks";
 import { settlementSourcesFollowOriginal } from "../invoiceSources";
 import { useFormAction } from "../useFormAction";
@@ -55,7 +55,7 @@ type InvoiceCandidate = {
   clientName: string;
   year: number;
   quarter: number;
-  pendingAccounts: string[];
+  sourceIds: number[];
   feePlanName: string;
   companyName: string;
   payeeCompanyId: number | null;
@@ -284,7 +284,7 @@ export default function InvoicesPage({ notify, mode = "issue" }: { notify: (mess
             platform_name: settlement.platform_name,
             fee_plan_name: settlement.fee_plan_name,
             fee_rate_percent: settlement.fee_rate * 100,
-            account_number: line.account_number,
+            account_number: line.transfer ? line.transfer.source_number + " -> " + line.account_number : line.account_number,
             scheme_name: line.scheme_name,
             start_date: line.start_date,
             closing_date: line.closing_date,
@@ -308,10 +308,7 @@ export default function InvoicesPage({ notify, mode = "issue" }: { notify: (mess
         clientName: first.client_name,
         year: first.year,
         quarter: first.quarter,
-        pendingAccounts: accounts.data.filter((account) => account.client_id === first.client_id
-          && accountOverlapsQuarter(account, first.year, first.quarter)
-          && !availableSettlements.some((settlement) => settlement.account_lines.some((line) => line.account_id === account.id)))
-          .map((account) => `${account.platform_name} · ${account.account_number} · ${account.fee_plan_name || "未分配计划"}`),
+        sourceIds: availableSettlements.map(item => item.id),
         feePlanName: [...new Set(availableSettlements.map((item) => item.fee_plan_name))].join(" / "),
         companyName: openCorrection?.target_company_name ?? originalInvoice?.company_name ?? "请选择收款公司",
         payeeCompanyId: openCorrection ? openCorrection.target_company_id ?? originalInvoice?.payee_company_id ?? null : null,
@@ -326,6 +323,11 @@ export default function InvoicesPage({ notify, mode = "issue" }: { notify: (mess
     return { candidates, lateSettlementGroupCount, ownershipMismatchGroupCount };
   }, [settlements.data, invoices.data, corrections.data, accounts.data]);
   const selectedCandidate = candidateState.candidates.find((candidate) => candidate.key === candidateKey) ?? null;
+  const draftCoverage = useCoverage(selectedCandidate && {
+    client_id: selectedCandidate.clientId, year: selectedCandidate.year, quarter: selectedCandidate.quarter,
+  }, selectedCandidate?.sourceIds ?? [], "create");
+  const issueCoverage = useCoverage(mode === "issue" && selected?.lifecycle_status === "DRAFT" ? selected : null,
+    selected?.settlement_ids?.length ? selected.settlement_ids : selected ? [selected.settlement_id] : [], "issue-" + selected?.id);
   const pendingReplacementCorrection = useMemo(() => {
     if (!selected || selected.lifecycle_status !== "ISSUED") return null;
     const settlementById = new Map(settlements.data.map((settlement) => [settlement.id, settlement]));
@@ -401,10 +403,12 @@ export default function InvoicesPage({ notify, mode = "issue" }: { notify: (mess
     if (!selectedCandidate) { event.preventDefault(); setError(cycleText("请选择可建立账单的客户季度组合")); return; }
     const payeeId = selectedCandidate.payeeCompanyId ?? (Number(payeeCompanyId) || null);
     if (!payeeId) { event.preventDefault(); setError("请选择本次账单的收款公司"); return; }
+    const review = draftCoverage.report && confirmCoverage(draftCoverage.report, "建立草稿");
+    if (!review) { event.preventDefault(); return; }
     return draftAction.submit(event, {
       save: async (data) => {
         const result = await postJson<Invoice>("/api/invoices", {
-          client_id: selectedCandidate.clientId, year: selectedCandidate.year,
+          ...review, client_id: selectedCandidate.clientId, year: selectedCandidate.year,
           quarter: selectedCandidate.quarter,
           payee_company_id: payeeId,
           language: data.get("language"),
@@ -433,11 +437,13 @@ export default function InvoicesPage({ notify, mode = "issue" }: { notify: (mess
     if (!selected || issueBusyRef.current || invoiceVoidBusyRef.current) return;
     const target = selected;
     const data = new FormData(event.currentTarget);
+    const review = issueCoverage.report && confirmCoverage(issueCoverage.report, "正式出具");
+    if (!review) return;
     issueBusyRef.current = true;
     try {
       setIssueBusy(true);
       setError("");
-      await postJson<Invoice>(`/api/invoices/${target.id}/issue`, { issue_date: data.get("issue_date"), due_date: data.get("due_date") || null, language: data.get("language") });
+      await postJson<Invoice>(`/api/invoices/${target.id}/issue`, { ...review, issue_date: data.get("issue_date"), due_date: data.get("due_date") || null, language: data.get("language") });
       await invoices.reload();
       notify("账单已出具并锁定编号");
     } catch (err) {
@@ -553,7 +559,9 @@ export default function InvoicesPage({ notify, mode = "issue" }: { notify: (mess
     setCorrectionBusy(true);
     setError("");
     try {
-      const draft = await postJson<Invoice>("/api/invoices", { client_id: original.client_id, year: original.year,
+      const review = await reviewReplacement(original);
+      if (!review) return;
+      const draft = await postJson<Invoice>("/api/invoices", { ...review, client_id: original.client_id, year: original.year,
         quarter: original.quarter, language: original.language });
       await invoices.reload();
       if (mode === "payment") window.location.hash = `/invoices/${draft.id}`; else setSelectedId(draft.id);
@@ -801,11 +809,11 @@ export default function InvoicesPage({ notify, mode = "issue" }: { notify: (mess
             {selectedCandidate ? <h3 className="workflow-form-heading">核对账户与金额</h3> : null}
             {selectedCandidate ? <div className="invoice-group-preview">
               <header><div><strong>{selectedCandidate.clientName} · {periodLabel(selectedCandidate.year, selectedCandidate.quarter)}</strong><span>{selectedCandidate.payeeCompanyId ? selectedCandidate.companyName : companies.data.find((company) => company.id === Number(payeeCompanyId))?.name ?? "请选择收款公司"} · {selectedCandidate.fcName} · {selectedCandidate.feePlanName}</span></div><div><small>{selectedCandidate.sourceCount}份结算</small><Money value={moneyFromCents(selectedCandidate.totalCents)} emphasis /></div></header>
-              {selectedCandidate.pendingAccounts.length ? <div className="invoice-candidate-warning" role="status"><strong>仍有 {selectedCandidate.pendingAccounts.length} {cycleText(" 个本季已启用账户未纳入本单：")}</strong><ul>{selectedCandidate.pendingAccounts.map((label) => <li key={label}>{label}</li>)}</ul>请先到账单计算核对并锁定所需账户；当前金额仅包含下列已锁定来源。</div> : null}
+              {draftCoverage.panel}
               <AccountLineTable lines={selectedCandidate.accountLines} />
             </div> : invoices.loading || settlements.loading ? <Loading /> : candidateState.candidates.length ? null : <EmptyState title={cycleText("暂无可建立的客户季度账单")} detail="需要同组已锁定结算，且冻结中介人一致；零服务费也可建立账单。" />}
 
-            <button className="primary" type="submit" disabled={invoiceMutationBusy || accounts.loading || Boolean(accounts.error) || companies.loading || Boolean(companies.error) || !selectedCandidate || !(selectedCandidate.payeeCompanyId ?? payeeCompanyId)}><FilePlus2 size={17} />{draftAction.pending ? "正在建立…" : "建立草稿"}</button>
+            <button className="primary" type="submit" disabled={invoiceMutationBusy || accounts.loading || Boolean(accounts.error) || companies.loading || Boolean(companies.error) || !draftCoverage.report || !selectedCandidate || !(selectedCandidate.payeeCompanyId ?? payeeCompanyId)}><FilePlus2 size={17} />{draftAction.pending ? "正在建立…" : "建立草稿"}</button>
           </form>
         </Panel></TaskView> : null}
       <div hidden={mode === "issue" && directoryTask !== "invoice-list"} id="invoice-list-panel" role={mode === "issue" ? "tabpanel" : undefined} aria-labelledby={mode === "issue" ? "invoice-list-tab" : undefined}>
@@ -858,7 +866,7 @@ export default function InvoicesPage({ notify, mode = "issue" }: { notify: (mess
       <WorkflowSection id="invoice-action" title={selected?.payment_status === "NOT_REQUIRED" && selected.lifecycle_status === "ISSUED" ? "第3步 · 查看无需付款账单" : mode === "issue" ? "第3步 · 正式出具或查看归档" : "第3步 · 登记付款或查看凭证"} description={selected?.payment_status === "NOT_REQUIRED" && selected.lifecycle_status === "ISSUED" ? "本单无需付款，可下载中英文PDF或办理账单更正。" : mode === "issue" ? "核对第2步的客户、期间、公司和逐行费用，再办理当前状态对应的操作。" : "付款前核对本单金额、实际现金、公司差额及凭证；已经付清的账单直接查阅记录。"}>
       {!selected ? <EmptyState title="先选择并核对账单" detail="完成第1、2步后，这里显示当前账单可办理的操作。" /> : null}
       {mode === "payment" && (selected?.lifecycle_status === "DRAFT" || selected?.lifecycle_status === "ISSUING") ? <p className="workflow-next">该账单尚未正式出具。<a className="text-link" href={`#/invoices/${selected.id}`}>前往账单出具处理</a></p> : null}
-      {mode === "issue" && selected?.lifecycle_status === "DRAFT" ? <Panel title="正式出具" subtitle="编号为公司全名-中介人英文姓名各词首字母-出具年月及三位流水，例如香港智石科技有限公司-TW-202609002。各公司及中介人共用当月流水，次月从001开始，预留号码不复用。"><form key={selected.id} className="inline-form" onSubmit={(e) => void issue(e)}><Field label="出具日期"><input name="issue_date" type="date" defaultValue={todayIso()} required disabled={invoiceMutationBusy} /></Field><Field label="到期日期" hint="留空则采用收款公司默认天数"><input name="due_date" type="date" disabled={invoiceMutationBusy} /></Field><Field label="账单语言"><select name="language" defaultValue={selected.language} disabled={invoiceMutationBusy}><option value="zh">中文</option><option value="en">英文</option></select></Field><button className="primary" type="submit" disabled={invoiceMutationBusy}>{issueBusy ? "正在出具..." : "确认出具并分配编号"}</button><button className="danger" type="button" disabled={invoiceMutationBusy} onClick={() => void voidInvoice()}><Ban size={17} />{invoiceVoidBusy ? "作废处理中..." : "作废草稿"}</button></form><small className="cell-note">请先核对：收款公司全名为“{selected.company_name || "未识别"}”，中介人为“{selected.fc_name || "未识别"}”，收费计划为“{selected.fee_plan_name || "未识别"}”，并逐行核对投资平台、子账户及当前平台计划。若草稿建立后同组结算发生变化，服务端会拒绝漏项签发。</small></Panel> : null}
+      {mode === "issue" && selected?.lifecycle_status === "DRAFT" ? <Panel title="正式出具" subtitle="编号为公司全名-中介人英文姓名各词首字母-出具年月及三位流水，例如香港智石科技有限公司-TW-202609002。各公司及中介人共用当月流水，次月从001开始，预留号码不复用。">{issueCoverage.panel}<form key={selected.id} className="inline-form" onSubmit={(e) => void issue(e)}><Field label="出具日期"><input name="issue_date" type="date" defaultValue={todayIso()} required disabled={invoiceMutationBusy} /></Field><Field label="到期日期" hint="留空则采用收款公司默认天数"><input name="due_date" type="date" disabled={invoiceMutationBusy} /></Field><Field label="账单语言"><select name="language" defaultValue={selected.language} disabled={invoiceMutationBusy}><option value="zh">中文</option><option value="en">英文</option></select></Field><button className="primary" type="submit" disabled={invoiceMutationBusy || !issueCoverage.report}>{issueBusy ? "正在出具..." : "确认出具并分配编号"}</button><button className="danger" type="button" disabled={invoiceMutationBusy} onClick={() => void voidInvoice()}><Ban size={17} />{invoiceVoidBusy ? "作废处理中..." : "作废草稿"}</button></form><small className="cell-note">请先核对：收款公司全名为“{selected.company_name || "未识别"}”，中介人为“{selected.fc_name || "未识别"}”，收费计划为“{selected.fee_plan_name || "未识别"}”，并逐行核对投资平台、子账户及当前平台计划。若草稿建立后同组结算发生变化，服务端会拒绝漏项签发。</small></Panel> : null}
       {mode === "issue" && selected?.lifecycle_status === "ISSUING" ? <Panel title="恢复出具中的账单" subtitle="系统在预留编号后曾中断。请依据归档文件完整性完成签发，或退回草稿重新出具；已预留编号永久保留且不会复用。"><div className="invoice-recovery"><div><strong>{!selected.issue_recovery ? "恢复状态尚未就绪" : selected.issue_recovery.files_complete ? "中英文归档文件完整" : "归档文件不完整"}</strong><span>{!selected.issue_recovery ? "请刷新账单清单；恢复状态可用前不会开放任何操作。" : selected.issue_recovery.files_complete ? "可以完成签发，也可以退回草稿重新核对。" : "不能直接完成签发，请退回草稿后重新生成两份归档PDF。"}</span></div><div className="invoice-actions"><button className="primary" type="button" disabled={Boolean(recoveryBusy) || !selected.issue_recovery?.can_complete} onClick={() => void recoverIssuing("COMPLETE")}><CheckCircle2 size={17} />{recoveryBusy === "COMPLETE" ? "正在核验..." : "完成签发"}</button><button className="secondary" type="button" disabled={Boolean(recoveryBusy) || !selected.issue_recovery?.can_return_to_draft} onClick={() => void recoverIssuing("RETURN_TO_DRAFT")}><RotateCcw size={17} />{recoveryBusy === "RETURN_TO_DRAFT" ? "正在退回..." : "退回草稿"}</button></div></div></Panel> : null}
       {selected?.lifecycle_status === "ISSUED" ? <Panel id="invoice-payment" title={mode === "issue" || selected.payment_status === "NOT_REQUIRED" ? "账单PDF与更正" : "付款确认与更正"} subtitle={selected.payment_status === "NOT_REQUIRED" ? "本单服务费为零，无需付款。中英文账单已归档，可下载或按正常流程更正。" : mode === "issue" ? "本单已正式出具，可下载中英文归档PDF；登记付款或查看付款凭证，请前往收款情况。" : selected.payment_status === "PAID" ? "本单已结清，可查看原始付款及相关退款凭证；如需修正账单，请使用更正流程。" : "新付款只允许一次完整确认；实际现金与人工确认的公司承担差额必须精确结清账单，付款凭证是硬前置。"}>
         <div className="workflow-current"><strong>本次账单：{selected.invoice_number} · {selected.client_name}</strong><p>应付 <Money value={selected.amount} /> · 已计现金 <Money value={selected.paid_amount} /> · 公司差额 <Money value={selected.adjustment_amount} /></p></div>

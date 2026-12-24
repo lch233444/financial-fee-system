@@ -497,7 +497,9 @@ def generate_settlement_pdf(
     )
 
     company = settlement.company
-    account_numbers = ", ".join(line.account.account_number for line in settlement.account_lines)
+    account_numbers = ", ".join(
+        (f"{line.transfer.source_number} -> " if line.transfer else "") + line.account.account_number
+        for line in settlement.account_lines)
     is_invoice = invoice is not None and settlement.service_fee_cents > 0
 
     def footer(canvas, doc) -> None:
@@ -579,7 +581,7 @@ def generate_settlement_pdf(
         for line in settlement.account_lines:
             account_rows.append(
                 [
-                    line.account.account_number,
+                    (f"{line.transfer.source_number}\n-> " if line.transfer else "") + line.account.account_number,
                     f"{line.start_date:%d/%m/%Y} - {line.closing_date:%d/%m/%Y}",
                     _money(line.closing_cents),
                     _money(line.net_contribution_cents or 0),

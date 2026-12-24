@@ -70,12 +70,14 @@ def init_db(*, target_settings=None, target_engine=None) -> None:
             from .services.zero_fee_invoice_contract import ZERO_FEE_REVISION, zero_fee_schema_is_current
             from .services.annual_period_contract import ANNUAL_REVISION, annual_schema_is_current
             from .services.transaction_void_contract import TRANSACTION_VOID_REVISION, transaction_void_schema_is_current
+            from .services.transfer_contract import TRANSFER_REVISION, transfer_schema_is_current
             # Stamp only inside the transaction that validates the complete
             # current schema. A partial unversioned shape remains untouched.
             with engine.begin() as connection:
                 connection.exec_driver_sql("BEGIN IMMEDIATE")
                 connection.exec_driver_sql("CREATE TABLE alembic_version (version_num VARCHAR(32) NOT NULL PRIMARY KEY)")
-                revision = (TRANSACTION_VOID_REVISION if transaction_void_schema_is_current(connection) else
+                revision = (TRANSFER_REVISION if transfer_schema_is_current(connection) else
+                            TRANSACTION_VOID_REVISION if transaction_void_schema_is_current(connection) else
                             ANNUAL_REVISION if annual_schema_is_current(connection) else
                             ZERO_FEE_REVISION if zero_fee_schema_is_current(connection) else MEETING_REVISION)
                 connection.exec_driver_sql("INSERT INTO alembic_version VALUES (?)", (revision,))
@@ -106,6 +108,7 @@ def init_db(*, target_settings=None, target_engine=None) -> None:
         for table in Base.metadata.sorted_tables:
             table.to_metadata(bootstrap_metadata)
         bootstrap_metadata.remove(bootstrap_metadata.tables["invoice_monthly_sequences"])
+        bootstrap_metadata.remove(bootstrap_metadata.tables["settlement_transfers"])
         for period_table in ("quarterly_settlements", "invoices"):
             bootstrap_metadata.tables[period_table]._columns.remove(bootstrap_metadata.tables[period_table].c.period_type)
         bootstrap_lines = bootstrap_metadata.tables["settlement_account_lines"]

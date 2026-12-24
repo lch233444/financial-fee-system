@@ -31,6 +31,7 @@ from .invoice_payee_contract import PAYEE_REVISION, payee_trigger_sql_is_current
 from .workflow_guard_contract import workflow_trigger_sql_is_current, workflow_trigger_sql_is_legacy
 from .annual_period_contract import ANNUAL_REVISION, PERIOD_TRIGGER_SQL, annual_schema_is_current
 from .transaction_void_contract import TRANSACTION_VOID_REVISION, VOID_TRIGGER_SQL, transaction_void_schema_is_current
+from .transfer_contract import TRANSFER_REVISION, TRANSFER_TRIGGERS, transfer_schema_is_current
 
 
 INCLUDED_DIRECTORIES = ("attachments", "statement_imports", "output")
@@ -64,6 +65,7 @@ SUPPORTED_DATABASE_REVISIONS = frozenset(
         "d4f8a1c73b29",
         "e8b2c6d91a04", PAYEE_REVISION, INVOICE_GROUP_REVISION, COMPANY_SCOPE_REVISION, RELEASE_100_REVISION, CORRECTION_REVISION, CLOSING_DATE_REVISION, MEETING_REVISION, ZERO_FEE_REVISION, ANNUAL_REVISION,
         TRANSACTION_VOID_REVISION,
+        TRANSFER_REVISION,
     }
 )
 OLD_HEAD_TRIGGER_NAMES = frozenset(
@@ -192,7 +194,7 @@ _LEGACY_REUSE_CORRECTION_FIELD = "legacy_reuse_correction_audit_id"
 _LEGACY_REUSE_REVISION = "c1a7d5e9b402"
 _LEGACY_REUSE_CORRECTION_ACTION = "LEGACY_STATEMENT_DELETE_ID_REUSE_DISAMBIGUATED"
 _LEGACY_REUSE_PROOF = "historical_delete_created_before_reused_statement"
-CURRENT_DATABASE_REVISION = TRANSACTION_VOID_REVISION
+CURRENT_DATABASE_REVISION = TRANSFER_REVISION
 PATH_REBASE_TRIGGER_NAMES = (
     "trg_attachment_financial_history_update",
     "trg_attachment_update_block_finalized_evidence",
@@ -675,7 +677,7 @@ class RestoreStageResult:
 
 def create_backup(snapshot_year: int | None = None, snapshot_quarter: int | None = None, *, _source_app_version: str | None = None) -> Path:
     # Only registered upgrades with an exact known source schema use this option.
-    if _source_app_version not in (None, "1.2.0", "1.3.1"):
+    if _source_app_version not in (None, "1.2.0", "1.3.1", "1.3.3"):
         raise ValueError("不支持的升级前备份版本")
     settings = get_settings()
     now = datetime.now()
@@ -1081,6 +1083,9 @@ def _rebase_data_package_database(
                     (json.dumps(rebased_paths, ensure_ascii=False), int(invoice_id))
                 )
 
+        rebase_guards = PATH_REBASE_TRIGGER_NAMES
+        if _sqlite_database_revision(database_path) == TRANSFER_REVISION:
+            rebase_guards += ("trg_transfer_attachments_update", "trg_transfer_statement_imports_update")
         needs_protected_update = bool(statement_updates or attachment_updates)
         trigger_sql: dict[str, str] = {}
         if needs_protected_update:
@@ -1088,18 +1093,18 @@ def _rebase_data_package_database(
                 str(name): str(sql or "")
                 for name, sql in connection.execute(
                     "SELECT name, sql FROM sqlite_master WHERE type = 'trigger' "
-                    f"AND name IN ({','.join('?' for _ in PATH_REBASE_TRIGGER_NAMES)})",
-                    PATH_REBASE_TRIGGER_NAMES,
+                    f"AND name IN ({','.join('?' for _ in rebase_guards)})",
+                    rebase_guards,
                 ).fetchall()
             }
-            if set(trigger_sql) != set(PATH_REBASE_TRIGGER_NAMES) or any(
-                not trigger_sql[name].strip() for name in PATH_REBASE_TRIGGER_NAMES
+            if set(trigger_sql) != set(rebase_guards) or any(
+                not trigger_sql[name].strip() for name in rebase_guards
             ):
                 raise ValueError("数据包数据库缺少路径重定向所需的完整保护规则")
 
         connection.execute("BEGIN IMMEDIATE")
         try:
-            for name in PATH_REBASE_TRIGGER_NAMES if needs_protected_update else ():
+            for name in rebase_guards if needs_protected_update else ():
                 connection.execute(f'DROP TRIGGER "{name}"')
             connection.executemany(
                 "UPDATE statement_imports SET stored_path = ? WHERE id = ?",
@@ -1117,7 +1122,7 @@ def _rebase_data_package_database(
                 "UPDATE invoices SET pdf_paths_json = ? WHERE id = ?",
                 invoice_updates,
             )
-            for name in PATH_REBASE_TRIGGER_NAMES if needs_protected_update else ():
+            for name in rebase_guards if needs_protected_update else ():
                 connection.execute(trigger_sql[name])
             connection.commit()
         except Exception:
@@ -1498,7 +1503,9 @@ def _validate_upgrade_revision(manifest: dict, revision: str | None) -> None:
     # Earlier formats require their matching program; never infer compatibility.
     revisions = {"1.1.4": MEETING_REVISION, "1.1.5": MEETING_REVISION, "1.1.6": ZERO_FEE_REVISION, "1.2.0": ZERO_FEE_REVISION,
                  "1.3.0": ANNUAL_REVISION, "1.3.1": ANNUAL_REVISION,
-                 "1.3.2": CURRENT_DATABASE_REVISION, APP_VERSION: CURRENT_DATABASE_REVISION}
+                 "1.3.2": TRANSACTION_VOID_REVISION, "1.3.3": TRANSACTION_VOID_REVISION}
+    if manifest.get("app_version") == APP_VERSION and revision == CURRENT_DATABASE_REVISION:
+        return
     if manifest.get("app_version") not in revisions or revision != revisions[manifest["app_version"]]:
         raise ValueError("该数据包版本或数据库结构尚不支持自动升级，请先用对应版本转换")
 
@@ -1510,13 +1517,13 @@ def _validate_manifest(manifest: object, *, allow_upgrade: bool = False) -> dict
     manifest_format = manifest.get("format")
     if manifest_format == BACKUP_FORMAT:
         version = manifest.get("app_version")
-        if allow_upgrade and version not in {"1.1.4", "1.1.5", "1.1.6", "1.2.0", "1.3.0", "1.3.1", "1.3.2", APP_VERSION}:
+        if allow_upgrade and version not in {"1.1.4", "1.1.5", "1.1.6", "1.2.0", "1.3.0", "1.3.1", "1.3.2", "1.3.3", APP_VERSION}:
             raise ValueError("该数据包版本暂不支持；高于当前程序的版本请先升级程序")
         if not allow_upgrade and version != APP_VERSION:
             raise ValueError(
                 f"数据包系统版本不一致：数据包为{manifest.get('app_version')}，当前系统为{APP_VERSION}"
             )
-        expected_keys = CURRENT_MANIFEST_KEYS if version in {"1.3.0", "1.3.1", "1.3.2", APP_VERSION} else MANIFEST_KEYS
+        expected_keys = CURRENT_MANIFEST_KEYS if version in {"1.3.0", "1.3.1", "1.3.2", "1.3.3", APP_VERSION} else MANIFEST_KEYS
         if set(manifest) != expected_keys:
             raise ValueError("数据包清单结构无效")
         cycle = manifest.get("settlement_cycle", "QUARTERLY")
@@ -1876,7 +1883,11 @@ def validate_database_structure(connection: sqlite3.Connection) -> None:
             or revision_rows[0][0] not in SUPPORTED_DATABASE_REVISIONS
         ):
             raise ValueError("备份数据库迁移版本不受当前系统支持")
-        has_transaction_void = revision_rows[0][0] == TRANSACTION_VOID_REVISION
+        has_transfer = revision_rows[0][0] == TRANSFER_REVISION
+        if (has_transfer != ("settlement_transfers" in table_names)
+                or (has_transfer and not transfer_schema_is_current(connection))):
+            raise ValueError("备份数据库内部转仓保护结构不兼容")
+        has_transaction_void = has_transfer or revision_rows[0][0] == TRANSACTION_VOID_REVISION
         database_revision = ANNUAL_REVISION if has_transaction_void else revision_rows[0][0]
         if has_transaction_void and not transaction_void_schema_is_current(connection):
             raise ValueError("备份数据库供款撤销保护结构不兼容")
@@ -2088,6 +2099,8 @@ def validate_database_structure(connection: sqlite3.Connection) -> None:
                 expected_trigger_names = expected_trigger_names | set(PERIOD_TRIGGER_SQL)
             if has_transaction_void:
                 expected_trigger_names = expected_trigger_names | set(VOID_TRIGGER_SQL)
+            if has_transfer:
+                expected_trigger_names = expected_trigger_names | set(TRANSFER_TRIGGERS)
             if set(trigger_sql) != expected_trigger_names or any(
                 not trigger_sql[name].strip() for name in expected_trigger_names
             ):

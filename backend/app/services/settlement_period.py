@@ -3,7 +3,7 @@ from datetime import date
 from sqlalchemy import or_, select
 from sqlalchemy.orm import Session
 
-from ..models import BalanceSnapshot, QuarterlySettlement, SettlementAccountLine, TransactionRecord
+from ..models import BalanceSnapshot, QuarterlySettlement, SettlementAccountLine, SettlementTransfer, TransactionRecord
 
 
 def cash_flow_conditions(account_id: int, opening_date: date, closing_date: date):
@@ -22,8 +22,10 @@ def transaction_locked_settlement_id(db: Session, *, account_id: int, transactio
         select(QuarterlySettlement.id)
         .join(SettlementAccountLine, SettlementAccountLine.settlement_id == QuarterlySettlement.id)
         .outerjoin(BalanceSnapshot, BalanceSnapshot.id == SettlementAccountLine.beginning_snapshot_id)
+        .outerjoin(SettlementTransfer, SettlementTransfer.line_id == SettlementAccountLine.id)
         .where(
-            SettlementAccountLine.account_id == account_id,
+            or_(SettlementAccountLine.account_id == account_id,
+                (SettlementTransfer.source_id == account_id) & (SettlementTransfer.transfer_date >= transaction_date)),
             QuarterlySettlement.status == "FINALIZED",
             or_(SettlementAccountLine.start_date <= transaction_date, BalanceSnapshot.as_of_date < transaction_date),
             SettlementAccountLine.closing_date >= transaction_date,

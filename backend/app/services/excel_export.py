@@ -104,7 +104,13 @@ def export_settlements_to_template(
         sheet.cell(row, 5, settlement.client.name)
         sheet.cell(row, 6, fc.name if fc else "")
         sheet.cell(row, 7, settlement.platform.name)
-        sheet.cell(row, 8, account_numbers)
+        if account_line is not None and account_line.transfer:
+            x = account_line.transfer
+            sheet.row_dimensions[row].height = max(sheet.row_dimensions[row].height or 0, 96)
+            account_numbers = (f"{x.source_number} → {account_numbers}\n"
+                               f"{x.transfer_date} 全额内部转仓 HKD {x.amount_cents // 100}.{x.amount_cents % 100:02d}"
+                               f"（不计净供款，凭证 #{x.proof_id}）")
+        sheet.cell(row, 8, account_numbers).data_type = "s"
         sheet.cell(row, 9, account_line.start_date if account_line is not None else settlement.start_date)
         sheet.cell(row, 10, account_line.closing_date if account_line is not None else settlement.closing_date)
         sheet.cell(row, 11, f"=J{row}-I{row}+1")

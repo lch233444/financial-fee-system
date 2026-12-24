@@ -249,9 +249,15 @@ export type Settlement = {
     account_number: string;
     scheme_name: string | null;
     previous_line_id: number | null;
+    transfer?: {
+      source_id: number; source_number: string; opening_id: number; opening: string;
+      contribution: string; withdrawal: string; transfer_date: string; amount: string;
+      proof_id: number; confirmed: boolean;
+    } | null;
     hwm_source_type?: "INITIAL_SNAPSHOT" | "PREVIOUS_SETTLEMENT" | null;
     hwm_override_reason?: string | null;
     hwm_override_confirmed?: boolean;
+    remark?: string | null;
     start_date: string;
     closing_date: string;
     days: number;

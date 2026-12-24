@@ -8,6 +8,7 @@ const invoice = { id: 1, client_id: 1, client_name: source.client_name, fc_id: 1
 test("零收费来源可以选入并建立草稿，收款公司仍必须明确选择", async () => {
   const writes: unknown[] = [];
   vi.stubGlobal("fetch", vi.fn(async (path: string, init?: RequestInit) => {
+    if (path.startsWith("/api/invoices/coverage?")) return Response.json({ source_ids: [1], rows: [], revision: "a".repeat(64) });
     if (init?.method === "POST") { writes.push(JSON.parse(init.body as string)); return new Response(JSON.stringify({ ...invoice, lifecycle_status: "DRAFT" })); }
     return new Response(JSON.stringify(path === "/api/settlements" ? [source] : path === "/api/companies" ? [{ id: 1, name: "Zero Company" }] : []));
   }));
@@ -18,6 +19,7 @@ test("零收费来源可以选入并建立草稿，收款公司仍必须明确�
   fireEvent.click(screen.getByRole("option", { name: /零收费测试客户.*港币 0.00/ }));
   expect((screen.getByRole("button", { name: "建立草稿" }) as HTMLButtonElement).disabled).toBe(true);
   fireEvent.change(screen.getByRole("combobox", { name: /^本次账单收款公司/ }), { target: { value: "1" } });
+  await screen.findByText(/已锁定覆盖/);
   fireEvent.click(screen.getByRole("button", { name: "建立草稿" }));
   await waitFor(() => expect(writes).toHaveLength(1));
   expect(writes[0]).toMatchObject({ client_id: 1, year: 2026, quarter: 1, payee_company_id: 1 });

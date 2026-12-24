@@ -47,10 +47,46 @@ test("结算选齐客户、平台和计划后才显示相应账户及可辨认�
   expect(screen.getByLabelText("QA-001 期初高水位线")).toBeTruthy();
 });
 
+test("特殊期初与退出日逐户核对流水，修改理由后撤销旧确认", async () => {
+  const records: Record<string, unknown[]> = {
+    "/api/clients": [{ id: 1, name: "边界客户", status: "ACTIVE" }],
+    "/api/platforms": [{ id: 1, name: "模拟平台" }],
+    "/api/fee-plans": [{ id: 1, name: "模拟计划" }],
+    "/api/accounts": [{ id: 1, client_id: 1, platform_id: 1, fee_plan_id: 1, account_number: "QA-002",
+      start_date: "2025-01-01", end_date: "2026-03-20", status: "ACTIVE" }],
+    "/api/balance-snapshots": [{ id: 2, account_id: 1, as_of_date: "2026-01-22", total_balance: "500.00" },
+      { id: 3, account_id: 1, as_of_date: "2026-03-20", total_balance: "700.00" }],
+    "/api/transactions?account_id=1": [
+      { id: 1, transaction_date: "2026-01-22", transaction_type: "CONTRIBUTION", amount: "100.00" },
+      { id: 2, transaction_date: "2026-01-05", transaction_type: "MONTHLY_CONTRIBUTION", amount: "100.00", void_reason: "已撤销" },
+      { id: 3, transaction_date: "2026-03-21", transaction_type: "WITHDRAWAL", amount: "700.00" }],
+  };
+  vi.stubGlobal("fetch", vi.fn(async (path: string) => Response.json(records[path] || [])));
+  render(<SettlementsPage notify={vi.fn()} />);
+  const combo = screen.getByRole("combobox", { name: "结算客户" }) as HTMLInputElement;
+  await waitFor(() => expect(combo.disabled).toBe(false));
+  fireEvent.focus(combo);
+  fireEvent.click(await screen.findByRole("option", { name: "边界客户" }));
+  fireEvent.click(screen.getByRole("button", { name: "建立此组合" }));
+  await screen.findByText(/退出后同额取款/);
+  const date = screen.getByLabelText("QA-002 开始日期") as HTMLInputElement;
+  expect(date.value).toBe("2026-01-01");
+  fireEvent.change(date, { target: { value: "2026-01-22" } });
+  expect(screen.getByText(/有 1 笔有效流水不另计/)).toBeTruthy();
+  const reason = screen.getByLabelText("前段收益处理依据");
+  fireEvent.change(reason, { target: { value: "逐户确认" } });
+  const check = screen.getByRole("checkbox", { name: /已逐户确认/ }) as HTMLInputElement;
+  fireEvent.click(check);
+  expect(check.checked).toBe(true);
+  fireEvent.change(reason, { target: { value: "重新确认" } });
+  expect(check.checked).toBe(false);
+});
+
 test("建立Invoice草稿的重复点击只产生一个请求", async () => {
   let finish!: (value: Response) => void;
   const writes: unknown[] = [];
   vi.stubGlobal("fetch", vi.fn(async (path: string, init?: RequestInit) => {
+    if (path.startsWith("/api/invoices/coverage?")) return Response.json({ source_ids: [1], rows: [], revision: "a".repeat(64) });
     if (init?.method === "POST") { writes.push(JSON.parse(init.body as string)); return new Promise<Response>((resolve) => { finish = resolve; }); }
     return new Response(JSON.stringify(path === "/api/settlements" ? [{ id: 1, client_id: 1, client_name: "测试客户", company_id: null, fc_id: 1, fee_plan_id: 1, fee_plan_name: "20%", year: 2026, quarter: 1, status: "FINALIZED", service_fee: "120.00", account_lines: [] }] : path === "/api/companies" ? [{ id: 5, name: "本次收款公司" }] : []));
   }));
@@ -63,6 +99,7 @@ test("建立Invoice草稿的重复点击只产生一个请求", async () => {
   fireEvent.submit(form);
   expect(writes).toHaveLength(0);
   fireEvent.change(screen.getByRole("combobox", { name: /^本次账单收款公司/ }), { target: { value: "5" } });
+  await screen.findByText(/已锁定覆盖/);
   fireEvent.submit(form); fireEvent.submit(form);
   expect(writes).toHaveLength(1);
   expect(writes[0]).toMatchObject({ payee_company_id: 5 });

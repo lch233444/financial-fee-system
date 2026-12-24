@@ -1,12 +1,13 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import date, timedelta
 
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from ..models import (
+    AuditEvent,
     BalanceSnapshot,
     Client,
     FC,
@@ -14,6 +15,7 @@ from ..models import (
     Platform,
     QuarterlySettlement,
     SettlementAccountLine,
+    SettlementTransfer,
     SubAccount,
     TransactionRecord,
 )
@@ -23,6 +25,7 @@ from .calculation import (
     calculate_account_settlement,
 )
 from .settlement_period import cash_flow_conditions
+from .full_transfer import TransferSpec, transfer_values
 from .settlement_cycle import period_dates, require_period, period_label
 
 
@@ -79,6 +82,10 @@ class SettlementLineSpec:
     remark: str | None = None
     hwm_override_reason: str | None = None
     hwm_override_confirmed: bool = False
+    transfer: TransferSpec | None = None
+    # None is reserved for replay of an already persisted line.
+    start_confirmed: bool | None = None
+    start_reason: str | None = None
 
 
 @dataclass(frozen=True)
@@ -92,6 +99,8 @@ class CurrentSettlementLine:
     hwm_source_type: str
     hwm_override_reason: str | None
     hwm_override_confirmed: bool
+    transfer: dict | None = None
+    start_review: dict | None = None
 
 
 @dataclass(frozen=True)
@@ -244,10 +253,23 @@ def calculate_current_settlement(
         raise SettlementCurrentStateError(400, "Closing Date必须位于所选结算期间且不早于Starting Date")
 
     account_ids = [line.account_id for line in line_specs]
+    account_ids.extend(line.transfer.source_id for line in line_specs if line.transfer)
     if not account_ids:
         raise SettlementCurrentStateError(400, "结算至少需要一个Sub Account")
     if len(account_ids) != len(set(account_ids)):
         raise SettlementCurrentStateError(400, "同一Sub Account不能重复加入结算")
+    reserved = (select(QuarterlySettlement.id).join(SettlementAccountLine).join(SettlementTransfer)
+                .where(SettlementTransfer.source_id.in_(account_ids), QuarterlySettlement.status != "VOID"))
+    if exclude_settlement_id is not None:
+        reserved = reserved.where(QuarterlySettlement.id != exclude_settlement_id)
+    if db.scalar(reserved):
+        raise SettlementCurrentStateError(409, "转出户已纳入全额转仓，不能再次独立结算")
+    pending_transfer = (select(QuarterlySettlement.id).join(SettlementAccountLine).join(SettlementTransfer)
+                        .where(SettlementAccountLine.account_id.in_(account_ids),
+                               QuarterlySettlement.status == "DRAFT",
+                               QuarterlySettlement.year * 4 + QuarterlySettlement.quarter < year * 4 + quarter))
+    if db.scalar(pending_transfer):
+        raise SettlementCurrentStateError(409, "请先锁定前期转仓结算，承接户不能另设首次高水位线")
     accounts = {
         item.id: item
         for item in db.scalars(select(SubAccount).where(SubAccount.id.in_(account_ids))).all()
@@ -329,7 +351,12 @@ def calculate_current_settlement(
         previous_line = previous_finalized_line(
             db, account_id=spec.account_id, year=year, quarter=quarter
         )
+        transfer = None
+        if previous_line and spec.transfer:
+            raise SettlementCurrentStateError(409, "涉及已有高水位线，暂不支持合并历史结算")
         if previous_line:
+            if line_start_date != natural_start:
+                raise SettlementCurrentStateError(409, "承接前期高水位线时不能后移计算起点")
             if spec.hwm_override_reason or spec.hwm_override_confirmed:
                 raise SettlementCurrentStateError(409, "后续期间HWM必须继承，不允许修改原因或覆盖确认")
             previous = db.get(QuarterlySettlement, previous_line.settlement_id)
@@ -380,6 +407,17 @@ def calculate_current_settlement(
                 )
             beginning_snapshot_id = beginning_snapshot.id
             beginning_cents = beginning_snapshot.total_balance_cents
+            if spec.transfer:
+                try:
+                    transfer = transfer_values(
+                        db, spec, accounts[spec.transfer.source_id], account, beginning_snapshot,
+                        line_start_date, line_closing_date, natural_start, natural_end, exclude_settlement_id,
+                    )
+                except ValueError as exc:
+                    raise SettlementCurrentStateError(409, str(exc)) from exc
+                beginning_cents += transfer["opening_cents"]
+                if spec.original_hwm_cents not in (None, beginning_cents):
+                    raise SettlementCurrentStateError(409, "合并高水位线必须等于两户期初之和")
             original_hwm_cents = beginning_cents if spec.original_hwm_cents is None else spec.original_hwm_cents
             hwm_source_type = "INITIAL_SNAPSHOT"
             modified = original_hwm_cents != beginning_cents
@@ -387,6 +425,32 @@ def calculate_current_settlement(
             hwm_override_confirmed = bool(modified and spec.hwm_override_confirmed)
             if modified and (not hwm_override_reason or len(hwm_override_reason) < 2 or not hwm_override_confirmed):
                 raise SettlementCurrentStateError(400, "修改首次自动HWM必须填写原因并单独确认")
+
+        expected = max(natural_start, account.start_date)
+        start_review = None
+        if line_start_date > expected:
+            start_review = dict(expected=str(expected), chosen=str(line_start_date), opening_id=beginning_snapshot_id,
+                flows=[[t.id, str(t.transaction_date), t.transaction_type, t.amount_cents] for t in db.scalars(
+                    select(TransactionRecord).where(TransactionRecord.account_id == account.id,
+                        TransactionRecord.void_reason.is_(None),
+                        TransactionRecord.transaction_date.between(expected, line_start_date)
+                    ).order_by(TransactionRecord.id))])
+            prefix = f"特殊期初（{expected} 延至 {line_start_date}，结余 #{beginning_snapshot_id}）已逐户确认："
+            if spec.start_confirmed is None:
+                event = db.scalar(select(AuditEvent).where(
+                    AuditEvent.entity_type == "SETTLEMENT", AuditEvent.entity_id == exclude_settlement_id,
+                    AuditEvent.action == "SETTLEMENT_HWM_CONFIRMED").order_by(AuditEvent.id.desc()).limit(1))
+                entries = (event.details_json or {}).get("accounts", []) if event else []
+                approved = next((r for r in entries if r.get("account_id") == account.id), {})
+                if (not approved.get("start_confirmed") or not approved.get("start_reason")
+                        or approved.get("start_review") != start_review):
+                    raise SettlementCurrentStateError(409, "特殊期初未经逐户确认或前段日期、流水已变化，请重新计算")
+            else:
+                if not spec.start_confirmed or not spec.start_reason:
+                    raise SettlementCurrentStateError(400, "后移计算起点必须填写前段收益处理依据并逐户确认")
+                spec = replace(spec, remark=prefix + spec.start_reason + ("\n" + spec.remark if spec.remark else ""))
+        elif spec.start_confirmed or spec.start_reason:
+            raise SettlementCurrentStateError(400, "计算起点未后移，请清除特殊期初确认")
 
         contribution_cents = db.scalar(
             select(func.coalesce(func.sum(TransactionRecord.amount_cents), 0)).where(
@@ -400,6 +464,9 @@ def calculate_current_settlement(
                 TransactionRecord.transaction_type == "WITHDRAWAL",
             )
         ) or 0
+        if transfer:
+            contribution_cents += transfer["contribution_cents"]
+            withdrawal_cents += transfer["withdrawal_cents"]
         try:
             calculation = calculate_account_settlement(
                 start_date=line_start_date,
@@ -422,6 +489,8 @@ def calculate_current_settlement(
         current_lines.append(
             CurrentSettlementLine(
                 spec=spec,
+                start_review=start_review,
+                transfer=transfer,
                 account_number=account.account_number,
                 calculation=calculation,
                 beginning_snapshot_id=beginning_snapshot_id,
@@ -489,6 +558,9 @@ def current_state_differences(
 
     for current_line in current.lines:
         persisted = persisted_by_account[current_line.spec.account_id]
+        if bool(current_line.transfer) != bool(persisted.transfer) or any(
+                getattr(persisted.transfer, k) != v for k, v in (current_line.transfer or {}).items()):
+            differences.append(f"Sub Account {current_line.account_number} 转仓依据")
         expected_line = {
             **current_line.calculation.to_dict(),
             "previous_line_id": current_line.previous_line_id,

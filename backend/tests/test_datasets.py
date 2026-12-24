@@ -106,21 +106,21 @@ def old_package(tmp_path, version, cycle="QUARTERLY"):
     settings = config.Settings(data_root=tmp_path / "legacy", codex_home=tmp_path / "old-codex", testing=True)
     settings.ensure_directories()
     with config.using_settings(settings):
-        revision = (backup.CURRENT_DATABASE_REVISION if version == "1.3.2" else
+        revision = (backup.TRANSACTION_VOID_REVISION if version in {"1.3.2", "1.3.3"} else
                     ANNUAL_REVISION if version in {"1.3.0", "1.3.1"} else
                     "d016f0ee1160" if version in {"1.1.6", "1.2.0"} else MEETING_REVISION)
         command.upgrade(_alembic_config(settings), revision)
     with closing(sqlite3.connect(settings.database_path)) as db:
         db.execute("INSERT INTO clients(id,name,status,created_at,updated_at) VALUES (1,'legacy customer','DRAFT','2026-10-23','2026-10-23')")
         db.execute("UPDATE app_settings SET value='1' WHERE key='id_high_water.clients'")
-        if revision in {ANNUAL_REVISION, backup.CURRENT_DATABASE_REVISION}:
+        if revision in {ANNUAL_REVISION, backup.TRANSACTION_VOID_REVISION}:
             db.execute("UPDATE app_settings SET value=? WHERE key='settlement_cycle'", (cycle,))
         db.commit()
     payload = settings.database_path.read_bytes()
     manifest = {"format": backup.BACKUP_FORMAT, "version": 1, "app_version": version,
                 "snapshot_period": {"year": 2026, "quarter": 4}, "created_at": "2026-10-23T00:00:00",
                 "files": [{"path": "database/financial_system.sqlite3", "sha256": hashlib.sha256(payload).hexdigest()}]}
-    if revision in {ANNUAL_REVISION, backup.CURRENT_DATABASE_REVISION}:
+    if revision in {ANNUAL_REVISION, backup.TRANSACTION_VOID_REVISION}:
         manifest["settlement_cycle"] = cycle
         if cycle == "ANNUAL":
             manifest["snapshot_period"]["quarter"] = 0
@@ -250,7 +250,7 @@ def test_restore_only_replaces_selected_dataset(workspace):
     assert client.get("/api/clients", headers=headers(manager)).json()[0]["name"] == "Primary retained"
 
 
-@pytest.mark.parametrize("version", ["1.3.0", "1.3.1", "1.3.2"])
+@pytest.mark.parametrize("version", ["1.3.0", "1.3.1", "1.3.2", "1.3.3"])
 @pytest.mark.parametrize("cycle", ["QUARTERLY", "ANNUAL"])
 def test_annual_schema_package_retains_cycle_and_independent_records(workspace, tmp_path, version, cycle):
     client, manager, settings = workspace

@@ -66,7 +66,12 @@ test("同客户两计划只出现一个缴费单候选，总额准确且提示�
     company_id: 1, fc_id: 1, year: 2026, quarter: 1, status: "FINALIZED", fee_rate: index === 0 ? 0.2 : 0.1,
     service_fee: index === 0 ? "20.01" : "30.01", account_lines: [{ id: index + 1, account_id: account.id, account_number: account.account_number, service_fee: index === 0 ? "20.01" : "30.01" }],
   }));
-  vi.stubGlobal("fetch", vi.fn(async (path: string) => new Response(JSON.stringify(path === "/api/settlements" ? sources : path === "/api/accounts" ? [...accounts, { ...accounts[0], id: 4, account_number: "A-PENDING" }] : records[path] ?? []))));
+  vi.stubGlobal("fetch", vi.fn(async (path: string) => new Response(JSON.stringify(path.startsWith("/api/invoices/coverage?") ? {
+    source_ids: [1, 2], revision: "a".repeat(64), rows: [
+      { account_id: 1, settlement_id: 1 }, { account_id: 2, settlement_id: 2 },
+      { account_id: 4, number: "A-PENDING", reason: "尚未结算" },
+    ],
+  } : path === "/api/settlements" ? sources : path === "/api/accounts" ? [...accounts, { ...accounts[0], id: 4, account_number: "A-PENDING" }] : records[path] ?? []))));
   render(<InvoicesPage notify={vi.fn()} />);
   const combo = screen.getByRole("combobox", { name: "客户季度账单组合" });
   await waitFor(() => expect((combo as HTMLInputElement).disabled).toBe(false));
@@ -75,7 +80,7 @@ test("同客户两计划只出现一个缴费单候选，总额准确且提示�
   expect(options).toHaveLength(1);
   expect(options[0].textContent).toContain("50.02");
   fireEvent.click(options[0]);
-  expect(screen.getByText(/A-PENDING/)).toBeTruthy();
+  expect(await screen.findByText(/A-PENDING/)).toBeTruthy();
   const preview = screen.getByRole("region", { name: "1 · 选择账单来源" });
   expect(within(preview).getByText("A-20")).toBeTruthy();
   expect(within(preview).getByText("A-10")).toBeTruthy();

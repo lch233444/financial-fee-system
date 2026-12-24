@@ -288,6 +288,8 @@ def test_each_account_uses_its_own_starting_and_closing_dates() -> None:
                 {
                     "account_id": second["id"],
                     "start_date": "2026-02-01",
+                    "start_reason": "合成测试，确认一月收益不纳入此次计算",
+                    "start_confirmed": True,
                     "closing_date": "2026-02-28",
                     "beginning_snapshot_id": second_beginning["id"],
                     "closing_snapshot_id": second_closing["id"],

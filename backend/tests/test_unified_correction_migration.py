@@ -38,6 +38,7 @@ def test_migration_preserves_open_corrections_and_all_existing_financial_fields(
     after = _business_rows(settings.database_path)
     after['invoice_corrections'] = [row[:-2] for row in after['invoice_corrections']]
     project_removed_meeting_fields(before, after)
+    assert after.pop("settlement_transfers") == []
     assert after == before
     with sqlite3.connect(settings.database_path) as sql:
         assert correction_schema_is_current(sql)
@@ -45,7 +46,7 @@ def test_migration_preserves_open_corrections_and_all_existing_financial_fields(
         assert sql.execute('PRAGMA foreign_key_check').fetchall() == []
         for correction in corrections:
             assert sql.execute('SELECT recalculate_settlements,revision_no FROM invoice_corrections WHERE id=?', (correction['id'],)).fetchone() == (None, 1)
-        assert len(_trigger_sql(settings.database_path)) == 70
+        assert len(_trigger_sql(settings.database_path)) == 84
 
 
 def test_migration_failure_rolls_back_columns_and_triggers(tmp_path, monkeypatch):

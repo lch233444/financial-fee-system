@@ -18,11 +18,12 @@ def old_registered(manager, version='1.2.0', cycle='QUARTERLY'):
     settings = manager.settings_for(identity)
     settings.ensure_directories()
     with config.using_settings(settings):
-        command.upgrade(_alembic_config(settings), ANNUAL_REVISION if version == '1.3.1' else 'd016f0ee1160')
+        command.upgrade(_alembic_config(settings), {'1.3.3': backup.TRANSACTION_VOID_REVISION,
+                        '1.3.1': ANNUAL_REVISION}.get(version, 'd016f0ee1160'))
     with closing(sqlite3.connect(settings.database_path)) as db:
         db.execute("INSERT INTO clients(id,name,status,created_at,updated_at) VALUES(1,'Keep old customer','DRAFT','2026-10-23','2026-10-23')")
         db.execute("UPDATE app_settings SET value='1' WHERE key='id_high_water.clients'")
-        if version == '1.3.1':
+        if version in {'1.3.1', '1.3.3'}:
             db.execute("UPDATE app_settings SET value=? WHERE key='settlement_cycle'", (cycle,))
         db.commit()
     (settings.data_root/'attachments'/'untouched.txt').write_bytes(b'original evidence')
@@ -31,7 +32,8 @@ def old_registered(manager, version='1.2.0', cycle='QUARTERLY'):
     return identity, settings
 
 
-@pytest.mark.parametrize("version,cycle", [("1.2.0","QUARTERLY"), ("1.3.1","QUARTERLY"), ("1.3.1","ANNUAL")])
+@pytest.mark.parametrize("version,cycle", [("1.2.0","QUARTERLY"), ("1.3.1","QUARTERLY"), ("1.3.1","ANNUAL"),
+                                           ("1.3.3","QUARTERLY"), ("1.3.3","ANNUAL")])
 def test_switch_registered_old_package_backs_up_rehearses_and_preserves(workspace, version, cycle):
     client, manager, _ = workspace
     identity, target = old_registered(manager, version, cycle)

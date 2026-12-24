@@ -9,6 +9,8 @@ import { Ban, Calculator, CheckCircle2, Download, Trash2 } from "lucide-react";
 import { api, download, postJson } from "../api";
 import { EmptyState, ErrorBanner, Field, Money, PageHeader, Panel, Loading, Pagination } from "../components";
 import { hwmBasis } from "../hwmBasis";
+import SettlementPrecheck from "../SettlementPrecheck";
+import { emptyChoice, pairAmount, TransferEditor, TransferResult, type TransferMap } from "../FullTransfer";
 import { settlementGroups } from "../settlementWorkspace";
 import { quarterDates, useApiList, usePagination } from "../hooks";
 import type { Account, BalanceSnapshot, Client, FeePlan, Platform, Settlement, Invoice } from "../types";
@@ -21,14 +23,36 @@ type LineState = Record<number, {
   originalHwm: string;
   overrideReason: string;
   confirmedBasis: string;
+  startReason?: string;
+  startConfirmed?: boolean;
 }>;
+
+type BoundaryFlow = { id: number; transaction_date: string; transaction_type: string; amount: string; void_reason: string | null };
+
+function BoundaryFlows({ accountId, first, late, exit, amount, end }: {
+  accountId: number; first: string; late?: string; exit: string | null; amount?: string; end: string;
+}) {
+  const records = useApiList<BoundaryFlow>("/api/transactions?account_id=" + accountId);
+  if (records.loading) return <p>正在核对期间流水…</p>;
+  if (records.error) return <p role="alert">流水读取失败，请先到结算前检查复核。{records.error}</p>;
+  const relevant = records.data.filter(t => !t.void_reason && t.transaction_date >= first && t.transaction_date <= end);
+  const early = relevant.filter(t => late && t.transaction_date <= late);
+  const withdrawals = relevant.filter(t => exit && t.transaction_type === "WITHDRAWAL" &&
+    (t.transaction_date === exit || (t.transaction_date > exit && t.amount === amount)));
+  return <>
+    {late && <p>截至所选期初含当日有 {early.length} 笔有效流水不另计。
+      {early.map(t => "#" + t.id + " " + t.transaction_date + " 港币 " + t.amount).join("，")}</p>}
+    {withdrawals.map(t => <p key={t.id}><strong>{t.transaction_date === exit ? "退出当日取款" : "退出后同额取款（本期不计）"}
+      {" #"}{t.id} · {t.transaction_date} · 港币 {t.amount}</strong>。请对照赎回记录核实是否重复。</p>)}
+  </>;
+}
 
 function SettlementAccountList({ item, accountById, clientId }: { item: Settlement; accountById: Map<number, Account>; clientId: string }) {
   if (String(item.client_id) !== clientId) return <small className="cell-note">选定客户后显示账户</small>;
   if (!item.account_lines.length) return <span>-</span>;
   return <div className="settlement-account-list">{item.account_lines.map((line) => {
     const scheme = accountById.get(line.account_id)?.scheme_name?.trim();
-    return <span key={line.id}><strong>{line.account_number}</strong><small>平台计划 · {scheme || "未填写"}</small></span>;
+    return <span key={line.id}><strong>{line.transfer && (line.transfer.source_number + " → ")}{line.account_number}</strong><small>平台计划 · {scheme || "未填写"}</small></span>;
   })}</div>;
 }
 
@@ -41,7 +65,7 @@ export default function SettlementsPage({ notify }: { notify: (message: string) 
   const settlements = useApiList<Settlement>("/api/settlements");
   const invoices = useApiList<Invoice>("/api/invoices");
   const currentYear = new Date().getFullYear();
-  const [task, setTask] = useState<"fee-work" | "fee-export" | "fee-history">("fee-work");
+  const [task, setTask] = useState<"fee-work" | "fee-export" | "fee-history" | "fee-check">("fee-work");
   const [workStep, setWorkStep] = useState<"select" | "entry" | "result">("select");
   const [resultOrigin, setResultOrigin] = useState<"select" | "entry" | "history">("select");
   const [clientId, setClientId] = useState("");
@@ -50,6 +74,7 @@ export default function SettlementsPage({ notify }: { notify: (message: string) 
   const [year, setYear] = useState(currentYear);
   const [quarter, setQuarter] = useState(() => isAnnualDataset() ? 0 : 1);
   const [lines, setLines] = useState<LineState>({});
+  const [transfers, setTransfers] = useState<TransferMap>({});
   const [historyClientId, setHistoryClientId] = useState("");
   const [historySearch, setHistorySearch] = useState("");
   const [historyStatus, setHistoryStatus] = useState("");
@@ -80,9 +105,22 @@ export default function SettlementsPage({ notify }: { notify: (message: string) 
   const availablePlans = plans.data.filter((plan) => clientId && platformId && clientGroups.some((group) => group.accounts[0].platform_id === Number(platformId) && group.accounts[0].fee_plan_id === plan.id));
   const groupAccounts = useMemo(() => groups.find((group) => group.key === `${clientId}:${platformId}:${planId}`)?.accounts ?? [], [groups, clientId, platformId, planId]);
   const selectedPlan = plans.data.find((plan) => plan.id === Number(planId));
+  const [periodStart, periodEnd] = quarterDates(year, quarter);
+  const pairs = groupAccounts.flatMap(source => {
+    if (!source.end_date || source.end_date >= periodEnd) return [];
+    const targets = groupAccounts.filter(a => a.start_date === source.start_date
+      && (!a.end_date || a.end_date >= periodEnd));
+    return targets.length ? [{ source, targets }] : [];
+  });
+  const outgoing = (id: number) => Boolean(transfers[id]?.target);
+  const incoming = (id: number) => pairs.find(({ source }) => transfers[source.id]?.target === String(id))?.source;
+  function opening(id: number) {
+    return lines[id] ? hwmBasis(id, lines[id], snapshots.data, settlements.data, year, quarter).snapshot : undefined;
+  }
+  useEffect(() => { setTransfers({}); }, [clientId, platformId, planId, year, quarter]);
   const history = useMemo(() => settlements.data.filter((item) => (!historyStatus || item.status === historyStatus)
     && (!historyClientId || item.client_id === Number(historyClientId))
-    && matchesSearch([item.client_name, item.platform_name, item.fee_plan_name, `${periodLabel(item.year, item.quarter)}`, ...item.account_lines.map((line) => line.account_number)].join(" "), historySearch)), [settlements.data, historySearch, historyStatus, historyClientId]);
+    && matchesSearch([item.client_name, item.platform_name, item.fee_plan_name, `${periodLabel(item.year, item.quarter)}`, ...item.account_lines.flatMap((line) => [line.account_number, line.transfer?.source_number])].join(" "), historySearch)), [settlements.data, historySearch, historyStatus, historyClientId]);
   const historyPages = usePagination(history, `${historySearch}:${historyStatus}:${historyClientId}`);
 
   const exportYears = useMemo(() => Array.from(new Set([
@@ -157,7 +195,13 @@ export default function SettlementsPage({ notify }: { notify: (message: string) 
 
   function updateLine(accountId: number, patch: Partial<LineState[number]>) {
     invalidateResult();
-    setLines((current) => ({ ...current, [accountId]: { ...current[accountId], confirmedBasis: "", ...patch } }));
+    const sourceId = outgoing(accountId) ? accountId : incoming(accountId)?.id;
+    if (sourceId) setTransfers(old => ({ ...old, [sourceId]: { ...old[sourceId], confirmed: false } }));
+    setLines((current) => ({ ...current, [accountId]: { ...current[accountId],
+      ...(patch.startReason === undefined && patch.startConfirmed === undefined ? { confirmedBasis: "" } : {}),
+      ...(patch.startDate !== undefined ? { startReason: "", originalHwm: "", overrideReason: "" } : {}),
+      ...(patch.startDate !== undefined || patch.beginningSnapshotId !== undefined || patch.enabled !== undefined
+        || patch.startReason !== undefined ? { startConfirmed: false } : {}), ...patch } }));
   }
 
   async function calculate() {
@@ -169,22 +213,46 @@ export default function SettlementsPage({ notify }: { notify: (message: string) 
     resultRevisionRef.current = requestRevision;
     setResult(null);
     try {
+      const receivers = new Set<string>();
+      for (const { source, targets } of pairs) {
+        const choice = transfers[source.id];
+        if (!choice?.target) continue;
+        const target = targets.find(a => String(a.id) === choice.target);
+        if (!target || !lines[source.id]?.enabled || !lines[target.id]?.enabled || receivers.has(choice.target)) {
+          throw new Error("请核对转仓双方均已加入，承接户不能重复选择");
+        }
+        receivers.add(choice.target);
+        if (!choice.confirmed || !choice.proof || !pairAmount(opening(source.id), opening(target.id))) {
+          throw new Error("请核对转仓双方同日期初、金额及转移证明，勾选确认后计算");
+        }
+      }
       const accountLines = groupAccounts
-        .filter((account) => lines[account.id]?.enabled)
+        .filter((account) => lines[account.id]?.enabled && !outgoing(account.id))
         .map((account) => {
           const input = lines[account.id];
+          const source = incoming(account.id);
+          const choice = source && transfers[source.id];
           const basis = hwmBasis(account.id, input, snapshots.data, settlements.data, year, quarter);
           if (!basis.snapshot || !basis.value) throw new Error(`${account.account_number}：请选择首次结算的期初结余并核对高水位线`);
           if (basis.modified && (!basis.confirmed || input.overrideReason.trim().length < 2)) {
             throw new Error(`${account.account_number}：修改首次自动高水位线必须填写原因并单独确认`);
           }
+          const [first] = quarterDates(year, quarter);
+          const late = input.startDate > (account.start_date && account.start_date > first ? account.start_date : first);
+          if (late && (!input.startConfirmed || (input.startReason?.trim().length ?? 0) < 2))
+            throw new Error(account.account_number + " 请填写前段收益处理依据并逐户确认特殊期初");
           return {
             account_id: account.id,
+            ...(late ? { start_reason: input.startReason!.trim(), start_confirmed: true } : {}),
             start_date: input.startDate,
             closing_date: input.closingDate,
             beginning_snapshot_id: basis.snapshot.id,
             closing_snapshot_id: Number(input.closingSnapshotId),
-            original_hwm: basis.value,
+            transfer: source && choice ? {
+              source_id: source.id, opening_id: opening(source.id)?.id, amount: choice.amount,
+              transfer_date: source.end_date, proof_id: Number(choice.proof), confirmed: choice.confirmed,
+            } : undefined,
+            original_hwm: source ? null : basis.value,
             hwm_override_reason: basis.modified ? input.overrideReason.trim() : null,
             hwm_override_confirmed: basis.modified && basis.confirmed,
           };
@@ -369,12 +437,16 @@ export default function SettlementsPage({ notify }: { notify: (message: string) 
     <div className="workflow-page settlement-workflow">
       <PageHeader title="账单计算" subtitle={cycleText("按客户和季度计算服务费，人工复核后锁定；可先导出 Excel，稍后出具账单。")} />
       <TaskTabs label="收费任务" value={task} onChange={setTask} disabled={settlementMutationBusy || exportBusy} items={[
+        { id: "fee-check", label: "结算前检查", detail: "核对本包资料与待补件账户" },
         { id: "fee-work", label: "计算与复核", detail: cycleText("选择客户季度，逐账户核算") },
         { id: "fee-export", label: "导出 Excel", detail: "导出已锁定的收费明细" },
         { id: "fee-history", label: "历史记录", detail: "查计算结果与已生成账单" },
       ]} />
       <TaskHelp title="计算前需要准备什么？">{cycleText("客户及账户须已启用并分配收费计划，备齐期初、期末结余和期间资金凭证；已有前序季度时，先完成其锁定。收款公司可在出具账单时再选择。")}</TaskHelp>
       {error || invoices.error || settlements.error || clients.error || accounts.error || platforms.error || plans.error || snapshots.error ? <ErrorBanner message={error || invoices.error || settlements.error || clients.error || accounts.error || platforms.error || plans.error || snapshots.error} /> : null}
+      <TaskView id="fee-check" active={task === "fee-check"}>
+        {task === "fee-check" && <SettlementPrecheck initialYear={year} initialQuarter={quarter} />}
+      </TaskView>
       <TaskView id="fee-work" active={task === "fee-work"}>
       <div hidden={workStep !== "select"}>
       {isAnnualDataset() && <p role="status">自然年度：{year}-01-01 至 {year}-12-31，全年结算一次；中途加入或退出按实际管理日期。</p>}
@@ -388,7 +460,7 @@ export default function SettlementsPage({ notify }: { notify: (message: string) 
           <div className="table-wrap" tabIndex={0} role="region" aria-label={cycleText("本季客户平台计划组合")}><table><thead><tr><th>客户</th><th>平台 / 收费计划</th><th>子账户</th><th>结算进度</th><th>已锁定服务费</th><th>操作</th></tr></thead><tbody>{groupPages.rows.map((group) => {
             const first = group.accounts[0];
             const settled = group.settlement;
-            const covered = settled?.status === "FINALIZED" ? group.accounts.filter((account) => settled.account_lines.some((line) => line.account_id === account.id)).length : 0;
+            const covered = settled?.status === "FINALIZED" ? group.accounts.filter((account) => settled.account_lines.some((line) => line.account_id === account.id || line.transfer?.source_id === account.id)).length : 0;
             const rate = settled ? settled.fee_rate * 100 : plans.data.find((plan) => plan.id === first.fee_plan_id)?.fee_rate_percent;
             return <tr key={group.key} className={group.key === `${clientId}:${platformId}:${planId}` ? "selected" : ""}><td><strong>{first.client_name || clients.data.find((client) => client.id === first.client_id)?.name}</strong></td><td>{first.platform_name || platforms.data.find((platform) => platform.id === first.platform_id)?.name}<small className="cell-note">{first.fee_plan_name || plans.data.find((plan) => plan.id === first.fee_plan_id)?.name}{rate != null ? ` · ${rate}%${settled ? "（结算费率）" : ""}` : ""}</small></td><td>{group.accounts.map((account) => <small className="cell-note" key={account.id}>{account.account_number}{account.scheme_name && account.scheme_name !== account.platform_name ? ` · ${account.scheme_name}` : ""}</small>)}</td><td>{settled ? <SettlementBillingStatus settlement={settled} invoices={invoices.data} /> : "待计算"}<small className="cell-note">已锁定 {covered} / {group.accounts.length} 个账户{settled?.status === "FINALIZED" && covered < group.accounts.length ? " · 有账户遗漏" : ""}</small></td><td>{settled?.status === "FINALIZED" ? <Money value={settled.service_fee} /> : "待锁定"}</td><td><button className="ghost" disabled={settlementMutationBusy} onClick={() => {
               if (settled) { showHistoricalResult(settled); return; }
@@ -409,6 +481,28 @@ export default function SettlementsPage({ notify }: { notify: (message: string) 
           <Field label="收费计划"><select disabled={settlementMutationBusy || !platformId} value={planId} onChange={(e) => { invalidateResult(); setPlanId(e.target.value); }}><option value="">请选择</option>{availablePlans.map((x) => <option key={x.id} value={x.id}>{x.name}{x.fee_rate_percent != null ? ` · ${x.fee_rate_percent}%` : ""}</option>)}</select></Field>
         </div>
         <div className="settlement-scope" role="status"><strong>{clientId ? clients.data.find((client) => client.id === Number(clientId))?.name : "先选择客户"} · {periodLabel(year, quarter)}</strong><span>{platformId ? platforms.data.find((platform) => platform.id === Number(platformId))?.name : "选择平台"} · {selectedPlan ? `${selectedPlan.name} · 利润收费 ${selectedPlan.fee_rate_percent}%` : "选择收费计划"}</span><span>{groupAccounts.length} 个子账户</span></div>
+        {workStep === "entry" && pairs.map(({ source, targets }) => {
+          const choice = transfers[source.id] ?? emptyChoice;
+          return <TransferEditor key={source.id} source={source} targets={targets}
+            choice={choice} combined={pairAmount(opening(source.id), opening(Number(choice.target)))}
+            disabled={settlementMutationBusy} onChange={next => {
+              invalidateResult();
+              setTransfers(old => ({...old, [source.id]: next}));
+              if (next.target && next.target !== choice.target) setLines(old => {
+                const updated = { ...old };
+                for (const id of [source.id, Number(next.target)]) {
+                  const account = accountById.get(id)!;
+                  const start = account.start_date && account.start_date > periodStart ? account.start_date : periodStart;
+                  const end = id === source.id ? source.end_date! : periodEnd;
+                  updated[id] = { ...old[id], enabled: true, originalHwm: "", overrideReason: "", confirmedBasis: "",
+                    startDate: start, closingDate: end, startConfirmed: false, startReason: "",
+                    beginningSnapshotId: old[id]?.startDate === start ? old[id].beginningSnapshotId : "",
+                    closingSnapshotId: old[id]?.closingDate === end && id !== source.id ? old[id].closingSnapshotId : "" };
+                }
+                return updated;
+              });
+            }} />;
+        })}
         <div className="account-entry-table" tabIndex={0} role="region" aria-label="账户结算输入，可横向滚动">
           <div className="account-entry header"><span>加入</span><span>子账户</span><span>开始日期</span><span>结算日期</span><span>期初结余</span><span>期末结余</span><span>期初高水位线</span></div>
           {groupAccounts.length ? groupAccounts.map((account) => {
@@ -417,26 +511,63 @@ export default function SettlementsPage({ notify }: { notify: (message: string) 
             const minimumStart = account.start_date && account.start_date > quarterStart ? account.start_date : quarterStart;
             const maximumClosing = account.end_date && account.end_date < quarterClosing ? account.end_date : quarterClosing;
             if (!line) return null;
+            const sender = incoming(account.id);
+            const paired = Boolean(sender || outgoing(account.id));
             const basis = hwmBasis(account.id, line, snapshots.data, settlements.data, year, quarter);
             const beginningOptions = basis.previous && basis.snapshot ? [basis.snapshot] : basis.options;
             const closingOptions = snapshots.data.filter((snapshot) => snapshot.account_id === account.id && snapshot.as_of_date === line?.closingDate && (line.closingDate === quarterClosing || line.closingDate === account.end_date));
             return <div className="account-entry" key={account.id}>
-              <span><input type="checkbox" aria-label={`将子账户 ${account.account_number}加入结算`} disabled={settlementMutationBusy} checked={lines[account.id]?.enabled ?? true} onChange={(e) => updateLine(account.id, { enabled: e.target.checked })} /></span>
+              <span><input type="checkbox" aria-label={`将子账户 ${account.account_number}加入结算`} disabled={settlementMutationBusy || paired} checked={lines[account.id]?.enabled ?? true} onChange={(e) => updateLine(account.id, { enabled: e.target.checked })} /></span>
               <span><strong>{account.account_number}</strong><small>{account.client_name} · {account.platform_name || "待确认投资平台"} · {account.fee_plan_name}{account.scheme_name && account.scheme_name !== account.platform_name ? ` · ${account.scheme_name}` : ""}</small></span>
-              <span><input aria-label={`${account.account_number} 开始日期`} type="date" disabled={settlementMutationBusy || !line?.enabled} min={minimumStart} max={line?.closingDate || maximumClosing} value={line?.startDate || ""} onChange={(e) => updateLine(account.id, { startDate: e.target.value, beginningSnapshotId: "" })} /></span>
-              <span><input aria-label={`${account.account_number} 结算日期`} type="date" disabled={settlementMutationBusy || !line?.enabled} min={line?.startDate || minimumStart} max={maximumClosing} value={line?.closingDate || ""} onChange={(e) => updateLine(account.id, { closingDate: e.target.value, closingSnapshotId: "" })} /></span>
+              <span><input aria-label={`${account.account_number} 开始日期`} type="date" disabled={settlementMutationBusy || paired || !line?.enabled || Boolean(basis.previous)} min={minimumStart} max={line?.closingDate || maximumClosing} value={line?.startDate || ""} onChange={(e) => updateLine(account.id, { startDate: e.target.value, beginningSnapshotId: "" })} /></span>
+              <span><input aria-label={`${account.account_number} 结算日期`} type="date" disabled={settlementMutationBusy || paired || !line?.enabled} min={line?.startDate || minimumStart} max={maximumClosing} value={line?.closingDate || ""} onChange={(e) => updateLine(account.id, { closingDate: e.target.value, closingSnapshotId: "" })} /></span>
               <span><select aria-label={`${account.account_number} 期初结余`} disabled={settlementMutationBusy || !line.enabled || Boolean(basis.previous)} value={basis.snapshot ? String(basis.snapshot.id) : ""} onChange={(e) => updateLine(account.id, { beginningSnapshotId: e.target.value })}><option value="">请选择首次期初结余</option>{beginningOptions.map((snapshot) => <option key={snapshot.id} value={snapshot.id}>{formatDate(snapshot.as_of_date)} · 港币 {snapshot.total_balance} · {snapshot.source_type === "STATEMENT_IMPORT" ? "账单导入" : "手动录入"} · {snapshot.evidence_complete ? "有凭证" : "待补凭证"}</option>)}</select></span>
-              <span><select aria-label={`${account.account_number} 期末结余`} disabled={settlementMutationBusy || !lines[account.id]?.enabled} value={lines[account.id]?.closingSnapshotId || ""} onChange={(e) => updateLine(account.id, { closingSnapshotId: e.target.value })}><option value="">请选择期末结余</option>{closingOptions.map((snapshot) => <option key={snapshot.id} value={snapshot.id}>港币 {snapshot.total_balance} · {snapshot.source_type === "STATEMENT_IMPORT" ? "账单导入" : "手动录入"} · {snapshot.evidence_complete ? "有凭证" : "待补凭证"}</option>)}</select></span>
+              {outgoing(account.id) ? <span>按转移证明核实</span> : <span><select aria-label={`${account.account_number} 期末结余`} disabled={settlementMutationBusy || !lines[account.id]?.enabled} value={lines[account.id]?.closingSnapshotId || ""} onChange={(e) => updateLine(account.id, { closingSnapshotId: e.target.value })}><option value="">请选择期末结余</option>{closingOptions.map((snapshot) => <option key={snapshot.id} value={snapshot.id}>港币 {snapshot.total_balance} · {snapshot.source_type === "STATEMENT_IMPORT" ? "账单导入" : "手动录入"} · {snapshot.evidence_complete ? "有凭证" : "待补凭证"}</option>)}</select></span>}
+              {paired ? <span>{sender ? "合并期初 " + (pairAmount(opening(sender.id), basis.snapshot) || "待选") : "并入承接户"}</span> :
               <span className="hwm-entry"><input aria-label={`${account.account_number} 期初高水位线`} type="number" min="0" step="0.01" placeholder="由期初结余自动填入" disabled={settlementMutationBusy || !line.enabled || !basis.snapshot} readOnly={Boolean(basis.previous)} value={basis.value} onChange={(e) => updateLine(account.id, { originalHwm: e.target.value })} />
                 <small>{basis.previous ? `继承账户结算 #${basis.previous.id} · 下期高水位线 ${basis.amount}` : basis.snapshot ? `首次期初结余 #${basis.snapshot.id} · ${formatDate(basis.snapshot.as_of_date)} · 港币 ${basis.amount}` : "先选择首次结算的期初结余"}</small>
                 {basis.modified ? <><input aria-label={`${account.account_number} 首次高水位线修改原因`} value={line.overrideReason} minLength={2} maxLength={500} placeholder="填写修改原因（2至500字）" disabled={settlementMutationBusy || !line.enabled} onChange={(e) => updateLine(account.id, { overrideReason: e.target.value })} />
                   <button className="secondary" type="button" disabled={settlementMutationBusy || !line.enabled || line.overrideReason.trim().length < 2 || basis.confirmed} onClick={() => {
                     if (window.confirm(`确认修改 ${account.account_number} 的首次高水位线？\n期初结余 #${basis.snapshot?.id}（${formatDate(basis.snapshot?.as_of_date)}）：港币 ${basis.amount}\n修改为：港币 ${basis.value}\n原因：${line.overrideReason.trim()}`)) updateLine(account.id, { confirmedBasis: basis.signature });
                   }}>{basis.confirmed ? "首次高水位线修改已确认" : "确认首次高水位线修改"}</button></> : null}
-              </span>
+              </span>}
             </div>;
           }) : <EmptyState title="没有匹配账户" detail="选择完整的客户、投资平台和收费计划后，系统只显示同组且已填写开始管理日期的已启用账户。" />}
         </div>
+        {workStep === "entry" && groupAccounts.map(account => {
+          const line = lines[account.id];
+          if (!line?.enabled || outgoing(account.id)) return null;
+          const [start, end] = quarterDates(year, quarter);
+          const first = account.start_date && account.start_date > start ? account.start_date : start;
+          const exit = account.end_date && account.end_date <= end ? account.end_date : null;
+          const late = line.startDate > first;
+          const basis = hwmBasis(account.id, line, snapshots.data, settlements.data, year, quarter);
+          const missing = !basis.previous && !basis.options.length;
+          if (!missing && !late && !exit) return null;
+          const records = snapshots.data.filter(s => s.account_id === account.id);
+          const next = records.filter(s => s.as_of_date > first && s.as_of_date <= (exit || end))
+            .sort((a,b) => a.as_of_date.localeCompare(b.as_of_date))[0];
+          const closing = records.find(s => s.as_of_date === exit);
+          return <section key={account.id} className="invoice-candidate-warning boundary-review">
+            <strong>{account.account_number} · 本期管理范围 {first} 至 {exit || end}</strong>
+            {missing && <p>缺少与计算起点匹配的结余，请先补同日证明或核实替代证明。
+              {next && <>可核对 {next.as_of_date} 的结余（港币 {next.total_balance}），不会自动采用。</>}</p>}
+            {(exit || late) && <BoundaryFlows accountId={account.id} first={first} end={end}
+              late={late ? line.startDate : undefined} exit={exit} amount={closing?.total_balance} />}
+            {late && <>
+              <p>特殊期初从 {line.startDate} 起算，之前收益未覆盖。期初快照当日及之前的流水不另计。请先在结算前检查中核对原件和流水。</p>
+              <Field label="前段收益处理依据"><input maxLength={500} value={line.startReason ?? ""} disabled={settlementMutationBusy}
+                placeholder="填写逐户决定和凭证依据" onChange={e => updateLine(account.id, { startReason: e.target.value })} /></Field>
+              <label><input type="checkbox" checked={Boolean(line.startConfirmed)}
+                disabled={settlementMutationBusy || !basis.snapshot || (line.startReason?.trim().length ?? 0) < 2}
+                onChange={e => updateLine(account.id, { startConfirmed: e.target.checked })} />
+                已逐户确认 {account.account_number} 的特殊期初及前段收益处理，保留真实管理日期</label>
+            </>}
+            {exit && <p>退出日 {exit} · {closing ? "港币 " + closing.total_balance + " " + (closing.remark || "") : "缺少退出前结余，不能补零"}。
+              {closing?.total_balance === "0.00" && "请核实零余额是否为清仓后记录。"}
+              请核实赎回或转出证明、剩余资产和当日取款，避免重复计入同一笔赎回。</p>}
+          </section>;
+        })}
         <div className="form-actions"><button className="primary" disabled={settlementMutationBusy || !clientId || !platformId || !planId || !groupAccounts.length} onClick={() => void calculate()}><Calculator size={17} />{busy ? "计算中..." : "计算并保存草稿"}</button></div>
       </Panel>
 
@@ -445,9 +576,11 @@ export default function SettlementsPage({ notify }: { notify: (message: string) 
       {workStep === "result" ? <DetailBack label={resultOrigin === "entry" ? "返回填写" : resultOrigin === "history" ? "返回历史记录" : "返回选择"} title="3 · 复核计算结果" disabled={settlementMutationBusy} onBack={() => { if (resultOrigin === "history") { setTask("fee-history"); setWorkStep("select"); } else setWorkStep(resultOrigin); }} /> : null}
       {result ? <Panel id="settlement-result" step="第3步 · 核对结果并锁定" title={`计算结果 · 版本${result.version_no}`} subtitle={`${result.calculation_mode === "ACCOUNT_HWM" ? "账户级高水位线" : "历史组合高水位线"} · Formula ${result.formula_version} · ${result.status === "DRAFT" ? "尚未锁定" : result.status === "FINALIZED" ? "已锁定" : "已作废并冻结为历史"}`}>
         <div className="workflow-current"><strong>{result.status === "DRAFT" ? "当前：草稿待人工复核" : result.status === "FINALIZED" ? "当前：本组合已锁定" : "当前：查看作废历史"}</strong><HelpTip title="当前结算的下一步">{result.status === "DRAFT" ? "逐账户核对金额、高水位线、收费及原始凭证；资料完整后点击“确认并锁定”。若来源有变，先重新计算。" : result.status === "FINALIZED" ? cycleText("核对该客户本季其余组合是否完成，再到账单出具建立或查看客户季度缴费单。") : "本记录不能再次锁定；按原组合重新计算并复核替代版本，保留旧记录供追溯。"}</HelpTip>{result.status === "FINALIZED" ? <a className="text-link" href="#/invoices">前往账单出具</a> : null}</div>
-        <div className="settlement-scope"><strong>{result.client_name} · {periodLabel(result.year, result.quarter)}</strong><span>{result.platform_name} · {result.fee_plan_name} · 结算费率 {(result.fee_rate * 100).toFixed(2)}%</span><span>结算 #{result.id} · {result.account_lines.length} 个账户</span></div>
+        <div className="settlement-scope"><strong>{result.client_name} · {periodLabel(result.year, result.quarter)}</strong><span>{result.platform_name} · {result.fee_plan_name} · 结算费率 {(result.fee_rate * 100).toFixed(2)}%</span><span>结算 #{result.id} · {result.account_lines.length + result.account_lines.filter(l => l.transfer).length} 个账户</span></div>
         <div className="calculation-grid"><span><small>期初结余</small><Money value={result.beginning} /></span><span><small>净供款</small><Money value={result.net_contribution} /></span><span><small>期末结余</small><Money value={result.closing} /></span><span><small>投资盈亏</small><Money value={result.gain_loss} /></span><span><small>期间费率</small><strong>{result.period_rate == null ? "N/A" : `${(result.period_rate * 100).toFixed(2)}%`}</strong></span><span><small>天数（仅展示）</small><strong>{result.days}</strong></span><span><small>调整后高水位线合计</small><Money value={result.adjusted_hwm} /></span><span><small>各账户超过高水位线的收益合计</small><Money value={result.chargeable_above_hwm} /></span><span className="highlight"><small>各账户服务费合计</small><Money value={result.service_fee} emphasis /></span><span><small>下期高水位线合计</small><Money value={result.next_hwm} /></span></div>
-        {result.account_lines.length && [clientId, historyClientId].includes(String(result.client_id)) ? <div tabIndex={0} role="region" aria-label="可滚动数据表格" className="table-wrap settlement-line-results"><table><thead><tr><th>子账户</th><th>账户期间</th><th>期初结余</th><th>净供款</th><th>期末结余</th><th>期初高水位线</th><th>超过高水位线的收益</th><th>服务费</th><th>凭证</th></tr></thead><tbody>{result.account_lines.map((line) => { const account = accountById.get(line.account_id); return <tr key={line.id}><td><strong>{line.account_number}</strong><small className="cell-note">{account ? [account.client_name, account.platform_name || "待确认投资平台", account.scheme_name !== account.platform_name ? account.scheme_name : null].filter(Boolean).join(" · ") : `${result.client_name} · ${result.platform_name}`}</small></td><td>{formatDate(line.start_date)} 至 {formatDate(line.closing_date)}<small className="cell-note">{line.days}天</small></td><td><Money value={line.beginning} /></td><td><Money value={line.net_contribution || "0.00"} /></td><td><Money value={line.closing} /></td><td><Money value={line.original_hwm || "0.00"} /><small className="cell-note">{line.hwm_source_type === "INITIAL_SNAPSHOT" ? `首次期初结余 #${line.beginning_snapshot_id}` : line.hwm_source_type === "PREVIOUS_SETTLEMENT" ? `继承账户结算 #${line.previous_line_id}` : "历史记录"}</small>{line.hwm_override_confirmed ? <small className="cell-note">修改已确认：{line.hwm_override_reason}</small> : null}</td><td><Money value={line.chargeable_above_hwm || "0.00"} /></td><td><Money value={line.service_fee || "0.00"} /></td><td>{(line.beginning_evidence_count || 0) > 0 && (line.closing_evidence_count || 0) > 0 ? "完整" : "待补"}</td></tr>; })}</tbody></table></div> : null}
+        {[clientId, historyClientId].includes(String(result.client_id)) && result.account_lines.map(line =>
+          line.transfer ? <TransferResult key={line.id} line={line} /> : null)}
+        {result.account_lines.length && [clientId, historyClientId].includes(String(result.client_id)) ? <div tabIndex={0} role="region" aria-label="可滚动数据表格" className="table-wrap settlement-line-results"><table><thead><tr><th>子账户</th><th>账户期间</th><th>期初结余</th><th>净供款</th><th>期末结余</th><th>期初高水位线</th><th>超过高水位线的收益</th><th>服务费</th><th>凭证</th></tr></thead><tbody>{result.account_lines.map((line) => { const account = accountById.get(line.account_id); return <tr key={line.id}><td><strong>{line.transfer && (line.transfer.source_number + " → ")}{line.account_number}</strong><small className="cell-note">{account ? [account.client_name, account.platform_name || "待确认投资平台", account.scheme_name !== account.platform_name ? account.scheme_name : null].filter(Boolean).join(" · ") : `${result.client_name} · ${result.platform_name}`}</small></td><td>{formatDate(line.start_date)} 至 {formatDate(line.closing_date)}<small className="cell-note">{line.days}天</small>{line.remark && <small className="cell-note">{line.remark}</small>}</td><td><Money value={line.beginning} /></td><td><Money value={line.net_contribution || "0.00"} /></td><td><Money value={line.closing} /></td><td><Money value={line.original_hwm || "0.00"} /><small className="cell-note">{line.transfer ? "合并期初 #" + line.transfer.opening_id + " 和 #" + line.beginning_snapshot_id : line.hwm_source_type === "INITIAL_SNAPSHOT" ? `首次期初结余 #${line.beginning_snapshot_id}` : line.hwm_source_type === "PREVIOUS_SETTLEMENT" ? `继承账户结算 #${line.previous_line_id}` : "历史记录"}</small>{line.hwm_override_confirmed ? <small className="cell-note">修改已确认：{line.hwm_override_reason}</small> : null}</td><td><Money value={line.chargeable_above_hwm || "0.00"} /></td><td><Money value={line.service_fee || "0.00"} /></td><td>{(line.beginning_evidence_count || 0) > 0 && (line.closing_evidence_count || 0) > 0 ? "完整" : "待补"}</td></tr>; })}</tbody></table></div> : null}
         {result.status === "VOID" ? <div className="invoice-candidate-warning">作废原因：{result.void_reason || "未记录"}{result.replaces_settlement_id ? ` · 本记录替代结算 #${result.replaces_settlement_id}` : ""}</div> : null}
         <div className="form-actions">{result.status === "DRAFT" ? <><button className="primary" disabled={settlementMutationBusy} onClick={() => void finalize(result.id)}><CheckCircle2 size={17} />{finalizeBusy ? "锁定中..." : "确认并锁定"}</button><button className="danger" disabled={settlementMutationBusy} onClick={() => void deleteDraft(result)}><Trash2 size={17} />{deleteBusy ? "删除中..." : "删除草稿"}</button></> : result.status === "FINALIZED" ? <><button className="ghost" disabled={settlementMutationBusy} onClick={() => void download(`/api/exports/excel?settlement_ids=${result.id}`, `settlement_${result.id}.xlsx`, { method: "POST" })}><Download size={17} />内部Excel</button><button className="danger" disabled={settlementMutationBusy} onClick={() => void voidFinalized(result)}><Ban size={17} />{voidBusy ? "作废处理中..." : "作废结算"}</button></> : null}</div>
       </Panel> : null}

@@ -2,7 +2,8 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Query, Response
+from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.orm import Session, selectinload
@@ -15,12 +16,16 @@ from ..models import (
     InvoiceSource,
     QuarterlySettlement,
     SettlementAccountLine,
+    SettlementTransfer,
     TransactionRecord,
 )
 from ..money import to_cents
 from ..schemas import SettlementCalculateRequest, VoidRequest
 from ..serializers import settlement_dict
 from ..services.settlement_cycle import require_period
+from ..services.full_transfer import TransferSpec
+from ..services.settlement_precheck import settlement_precheck
+from ..services.precheck_excel import precheck_workbook
 from ..services.evidence_counts import snapshot_evidence_counts
 from ..services.evidence_integrity import (
     snapshot_evidence_problem,
@@ -84,6 +89,34 @@ def list_settlements(
         for snapshot_id in (line.beginning_snapshot_id, line.closing_snapshot_id)
     ))
     return [settlement_dict(item, evidence_counts=counts) for item in items]
+
+
+@router.get("/precheck")
+def precheck(response: Response, year: int = Query(ge=2000, le=2200),
+             quarter: int = Query(ge=0, le=4), db: Session = Depends(get_db)) -> dict:
+    response.headers["Cache-Control"] = "no-store"
+    return settlement_precheck(db, year, quarter)
+
+
+class PrecheckExport(BaseModel):
+    year: int = Field(ge=2000, le=2200)
+    quarter: int = Field(ge=0, le=4)
+    revision: str = Field(min_length=64, max_length=64)
+    accounts: dict[int, str] = Field(min_length=1)
+
+
+@router.post("/precheck/excel")
+def export_precheck(payload: PrecheckExport, db: Session = Depends(get_db)) -> Response:
+    report = settlement_precheck(db, payload.year, payload.quarter)
+    if report["revision"] != payload.revision:
+        raise HTTPException(409, "检查资料已有变化，请重新检查再导出")
+    if payload.accounts.keys() - {row["id"] for row in report["rows"]}:
+        raise HTTPException(400, "选中账户不属于本次检查范围")
+    if any(len(tag) > 40 or any(ord(ch) < 32 for ch in tag) for tag in payload.accounts.values()):
+        raise HTTPException(400, "来源组别须在40字内且不含控制字符")
+    return Response(precheck_workbook(report, payload.accounts),
+                    media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                    headers={"Cache-Control": "no-store", "Content-Disposition": "attachment; filename=precheck.xlsx"})
 
 
 @router.get("/{settlement_id}")
@@ -167,15 +200,26 @@ def calculate_or_update_settlement(
     )
     if existing and existing.status != "DRAFT":
         raise HTTPException(status_code=409, detail="已Finalized的Settlement不能直接重算")
+    if existing and any(line.transfer for line in existing.account_lines):
+        prior_pairs = {(l.transfer.source_id, l.account_id) for l in existing.account_lines if l.transfer}
+        next_pairs = {(l.transfer.source_id, l.account_id) for l in payload.account_lines if l.transfer}
+        if not prior_pairs.issubset(next_pairs):
+            raise HTTPException(409, "不能在重算时移除已确认转仓，请核对后先删除原草稿")
 
     line_specs = [
         SettlementLineSpec(
             account_id=line.account_id,
+            start_reason=line.start_reason,
+            start_confirmed=line.start_confirmed,
             start_date=line.start_date,
             closing_date=line.closing_date,
             beginning_snapshot_id=line.beginning_snapshot_id,
             closing_snapshot_id=line.closing_snapshot_id,
             original_hwm_cents=to_cents(line.original_hwm) if line.original_hwm is not None else None,
+            transfer=TransferSpec(
+                line.transfer.source_id, line.transfer.opening_id, line.transfer.transfer_date,
+                to_cents(line.transfer.amount), line.transfer.proof_id, line.transfer.confirmed,
+            ) if line.transfer else None,
             hwm_override_reason=line.hwm_override_reason,
             hwm_override_confirmed=line.hwm_override_confirmed,
             remark=line.remark,
@@ -229,6 +273,7 @@ def calculate_or_update_settlement(
         item.account_lines.append(
             SettlementAccountLine(
                 account_id=current_line.spec.account_id,
+                transfer=SettlementTransfer(**current_line.transfer) if current_line.transfer else None,
                 previous_line_id=current_line.previous_line_id,
                 beginning_snapshot_id=current_line.beginning_snapshot_id,
                 closing_snapshot_id=current_line.closing_snapshot_id,
@@ -257,8 +302,20 @@ def calculate_or_update_settlement(
             )
         )
     db.flush()
+    for line in item.account_lines:
+        if line.transfer:
+            x = line.transfer
+            db.add(AuditEvent(action="FULL_TRANSFER_CONFIRMED", entity_type="SETTLEMENT", entity_id=item.id,
+                details_json={"line_id": line.id, "source_id": x.source_id, "receiver_id": line.account_id,
+                              "source_opening": x.opening_id, "receiver_opening": line.beginning_snapshot_id,
+                              "amount_cents": x.amount_cents, "date": x.transfer_date.isoformat(),
+                              "proof_id": x.proof_id, "proof_hash": x.proof_hash, "confirmed": x.confirmed}))
     db.add(AuditEvent(action="SETTLEMENT_HWM_CONFIRMED", entity_type="SETTLEMENT", entity_id=item.id,
         details_json={"accounts": [{"account_id": line.spec.account_id,
+            "calculation_start": str(line.calculation.start_date),
+            "closing_date": str(line.calculation.closing_date),
+            "start_reason": line.spec.start_reason, "start_confirmed": line.spec.start_confirmed,
+            "start_review": line.start_review,
             "source_type": line.hwm_source_type, "snapshot_id": line.beginning_snapshot_id,
             "previous_line_id": line.previous_line_id,
             "source_amount_cents": line.calculation.original_hwm_cents if line.previous_line_id else line.calculation.beginning_cents,
@@ -349,6 +406,7 @@ def finalize_settlement(settlement_id: int, db: Session = Depends(get_db)) -> di
             beginning_snapshot_id=line.beginning_snapshot_id,
             closing_snapshot_id=line.closing_snapshot_id,
             original_hwm_cents=line.original_hwm_cents,
+            transfer=TransferSpec.from_line(line),
             hwm_override_reason=line.hwm_override_reason,
             hwm_override_confirmed=line.hwm_override_confirmed,
             remark=line.remark,

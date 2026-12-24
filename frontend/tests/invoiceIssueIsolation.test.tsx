@@ -16,6 +16,7 @@ test("切换Draft重置签发日期、到期日期和语言，仅向当前账单
   const drafts = [draft, { ...draft, id: 2, client_id: 2, client_name: "合成客户B", company_name: "合成公司B", payee_company_id: 2 }];
   const posts: Array<{ path: string; body: unknown }> = [];
   vi.stubGlobal("fetch", vi.fn(async (path: string, init?: RequestInit) => {
+    if (path.startsWith("/api/invoices/coverage?")) return Response.json({ source_ids: [1], rows: [], revision: "a".repeat(64) });
     if (init?.method === "POST") {
       posts.push({ path, body: JSON.parse(String(init.body)) });
       return new Response(JSON.stringify(drafts[1]));
@@ -41,8 +42,9 @@ test("切换Draft重置签发日期、到期日期和语言，仅向当前账单
   expect.soft((formB.getByLabelText("出具日期") as HTMLInputElement).value).toBe(todayIso());
   expect.soft((formB.getByLabelText(/^到期日期/) as HTMLInputElement).value).toBe("");
   expect.soft((formB.getByLabelText("账单语言") as HTMLSelectElement).value).toBe("en");
+  await formB.findByText(/已锁定覆盖/);
   fireEvent.click(formB.getByRole("button", { name: "确认出具并分配编号" }));
   await waitFor(() => expect(posts).toHaveLength(1));
-  expect(posts).toEqual([{ path: "/api/invoices/2/issue", body: { issue_date: todayIso(), due_date: null, language: "en" } }]);
+  expect(posts).toEqual([{ path: "/api/invoices/2/issue", body: { issue_date: todayIso(), due_date: null, language: "en", coverage_revision: "a".repeat(64), coverage_confirmed: false } }]);
   await waitFor(() => expect((formB.getByRole("button", { name: "确认出具并分配编号" }) as HTMLButtonElement).disabled).toBe(false));
 });

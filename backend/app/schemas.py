@@ -205,8 +205,21 @@ class BalanceSnapshotCreate(BaseModel):
         return _require_cent_precision(value)
 
 
+class FullTransferInput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    source_id: int = Field(gt=0)
+    opening_id: int = Field(gt=0)
+    transfer_date: date
+    amount: Decimal = Field(gt=0, max_digits=15, decimal_places=2)
+    proof_id: int = Field(gt=0)
+    confirmed: StrictBool
+
+
 class SettlementAccountInput(BaseModel):
     account_id: int
+    start_reason: str | None = Field(default=None, min_length=2, max_length=500)
+    start_confirmed: StrictBool = False
+    transfer: FullTransferInput | None = None
     start_date: date | None = None
     closing_date: date | None = None
     beginning_snapshot_id: int | None = None
@@ -216,7 +229,7 @@ class SettlementAccountInput(BaseModel):
     hwm_override_confirmed: StrictBool = False
     remark: str | None = None
 
-    @field_validator("hwm_override_reason")
+    @field_validator("hwm_override_reason", "start_reason")
     @classmethod
     def validate_hwm_reason(cls, value: str | None) -> str | None:
         return _require_meaningful_reason(value) if value is not None else None
@@ -238,7 +251,12 @@ class SettlementCalculateRequest(BaseModel):
     account_lines: list[SettlementAccountInput] = Field(min_length=1)
 
 
-class InvoiceDraftCreate(BaseModel):
+class CoverageReview(BaseModel):
+    coverage_revision: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
+    coverage_confirmed: StrictBool = False
+
+
+class InvoiceDraftCreate(CoverageReview):
     payee_company_id: int | None = Field(default=None, gt=0)
     client_id: int
     year: int = Field(ge=2000, le=2200)
@@ -248,7 +266,7 @@ class InvoiceDraftCreate(BaseModel):
     language: Literal["zh", "en"] = "zh"
 
 
-class InvoiceIssueRequest(BaseModel):
+class InvoiceIssueRequest(CoverageReview):
     issue_date: date | None = None
     due_date: date | None = None
     language: Literal["zh", "en"] = "zh"

@@ -227,6 +227,10 @@ export default function TransactionsPage({ notify }: { notify: (message: string)
       {importMode === "auto" ? showImporter ? <div className="workflow-embedded"><Suspense fallback={<Loading />}><ImportsPage notify={notify} onBusyChange={setImporterBusy} embedded guided onConfirmed={() => { void refresh(); void accounts.reload(); void clients.reload(); }} /></Suspense></div> : <div className="import-entry"><ol className="workflow-outline" aria-label="原件识别导入步骤"><li>上传原始账单</li><li>选择导入记录并查看原件</li><li>核对客户、账户及结余，确认保存</li></ol><button className="primary" type="button" onClick={() => setShowImporter(true)}>{cycleText("开始导入季度结余")}</button></div> : <form className="form-grid" onSubmit={(event) => void submitSnapshot(event)}>
         <WorkflowStep number={1} title="选择结余账户" detail={selectedClient ? `当前客户：${selectedClient.name}。请选择本次结余对应的账户。` : "请先在上方“选择客户与期间”选定客户，再选择本次结余的账户。"} />
         {accountSelect("snapshot", busy)}
+        {accountById.get(Number(snapshotAccountId))?.end_date && <div className="invoice-candidate-warning">
+          该户退出日为 {accountById.get(Number(snapshotAccountId))?.end_date}。录入退出结余时，请按真实日期和退出前价值附原件，
+          在备注注明赎回或转出依据及剩余资产。请核对是否已记取款，勿将同一笔赎回重复计入或用零代填。
+        </div>}
         <WorkflowStep number={2} title="填写结余资料" />
         <div className="workflow-fields"><Field label="结余日期"><input name="date" type="date" defaultValue={todayIso()} required disabled={busy || !filters.clientId} /></Field>
         <Field label="结余金额（港币）"><input name="balance" type="number" min="0" step="0.01" required disabled={busy || !filters.clientId} /></Field>

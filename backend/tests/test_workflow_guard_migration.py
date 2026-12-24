@@ -132,8 +132,9 @@ def test_upgrade_preserves_skipped_history_and_locks_every_used_cash_date(tmp_pa
     for table in ('fcs', 'fee_plans'):
         before[table] = [row[:3] + row[4:] for row in before[table]]
     after['attachments'] = [row[:-1] for row in after['attachments']]
+    assert after.pop("settlement_transfers") == []
     assert after == before
-    assert len(_trigger_sql(settings.database_path)) == 70
+    assert len(_trigger_sql(settings.database_path)) == 84
     assert workflow_trigger_sql_is_current(_trigger_sql(settings.database_path))
     engine = create_engine(settings.database_url)
     with Session(engine) as db:

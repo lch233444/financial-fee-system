@@ -283,7 +283,25 @@ class SettlementAccountLine(TimestampMixin, Base):
     remark: Mapped[str | None] = mapped_column(Text)
 
     settlement: Mapped[QuarterlySettlement] = relationship(back_populates="account_lines")
+    transfer: Mapped[SettlementTransfer | None] = relationship(cascade="all, delete-orphan", lazy="joined")
     account: Mapped[SubAccount] = relationship()
+
+
+class SettlementTransfer(Base):
+    __tablename__ = "settlement_transfers"
+
+    line_id: Mapped[int] = mapped_column(ForeignKey("settlement_account_lines.id", ondelete="CASCADE"), primary_key=True)
+    source_id: Mapped[int] = mapped_column(ForeignKey("sub_accounts.id", ondelete="RESTRICT"))
+    source_number: Mapped[str] = mapped_column(Text)
+    opening_id: Mapped[int] = mapped_column(ForeignKey("balance_snapshots.id", ondelete="RESTRICT"))
+    opening_cents: Mapped[int] = mapped_column(Integer)
+    contribution_cents: Mapped[int] = mapped_column(Integer)
+    withdrawal_cents: Mapped[int] = mapped_column(Integer)
+    transfer_date: Mapped[date] = mapped_column(Date)
+    amount_cents: Mapped[int] = mapped_column(Integer)
+    proof_id: Mapped[int] = mapped_column(ForeignKey("attachments.id", ondelete="RESTRICT"))
+    proof_hash: Mapped[str] = mapped_column(Text)
+    confirmed: Mapped[bool] = mapped_column(Boolean)
 
 
 class InvoiceSequence(Base):
